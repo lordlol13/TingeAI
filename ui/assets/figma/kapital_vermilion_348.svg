@@ -1,0 +1,13 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="348" height="213" viewBox="0 0 348 213" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path id="Vermilion silk" d="M88.45 133.301C127.6 124.838 142.825 112.848 171.825 93.0993C195.025 78.2881 210.975 74.7616 231.275 78.9934C261.725 85.3411 295.8 103.679 348 123.427V157.987C277.675 142.47 215.325 125.543 166.75 122.722C132.675 119.901 113.1 128.364 88.45 133.301ZM0 0H0.000725L0 0.000705298V0ZM348 213H347.999L348 212.999V213Z" fill="url(#paint0_linear_0_33)"/>
+<defs>
+<linearGradient id="paint0_linear_0_33" x1="0" y1="0" x2="348" y2="0" gradientUnits="userSpaceOnUse">
+<stop stop-color="#9F2914"/>
+<stop offset="0.2" stop-color="#E63D06"/>
+<stop offset="0.4" stop-color="#F96300"/>
+<stop offset="0.6" stop-color="#EC3900"/>
+<stop offset="0.8" stop-color="#792B17"/>
+<stop offset="1" stop-color="#24372C"/>
+</linearGradient>
+</defs>
+</svg>

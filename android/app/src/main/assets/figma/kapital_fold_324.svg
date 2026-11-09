@@ -1,0 +1,14 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="324" height="213" viewBox="0 0 324 213" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path id="Upper iridescent fold" d="M178.875 0H324V42.3179C294.3 43.7285 268.65 27.5066 243 16.2219C219.375 7.05298 201.825 14.106 178.875 0ZM0 0H0.000675L0 0.000705298V0ZM324 213H323.999L324 212.999V213Z" fill="url(#paint0_linear_0_40)"/>
+<defs>
+<linearGradient id="paint0_linear_0_40" x1="0" y1="0" x2="324" y2="0" gradientUnits="userSpaceOnUse">
+<stop stop-color="#F7B331"/>
+<stop offset="0.166667" stop-color="#F37B06"/>
+<stop offset="0.333333" stop-color="#1EAE4C"/>
+<stop offset="0.5" stop-color="#E48D24"/>
+<stop offset="0.666667" stop-color="#571C18"/>
+<stop offset="0.833333" stop-color="#173355"/>
+<stop offset="1" stop-color="#202237"/>
+</linearGradient>
+</defs>
+</svg>

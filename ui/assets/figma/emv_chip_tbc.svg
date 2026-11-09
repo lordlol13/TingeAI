@@ -1,0 +1,18 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="45" height="34" viewBox="0 0 45 34" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="EMV chip">
+<g clip-path="url(#clip0_0_25)">
+<rect width="45" height="34" rx="6" fill="url(#paint0_linear_0_25)"/>
+<path id="Chip contacts" d="M15.75 0V10.2C11.85 14.7333 11.85 19.2667 15.75 23.8V34M29.25 0V10.2C33.15 14.7333 33.15 19.2667 29.25 23.8V34M0 11.22H14.4M0 22.44H14.4M30.6 11.22H45M30.6 22.44H45" stroke-width="0.8" stroke="#818A80"/>
+</g>
+<rect x="0.4" y="0.4" width="44.2" height="33.2" rx="5.6" stroke="#878E87" stroke-width="0.8"/>
+</g>
+<defs>
+<linearGradient id="paint0_linear_0_25" x1="0" y1="0" x2="45" y2="0" gradientUnits="userSpaceOnUse">
+<stop stop-color="#ECEEE7"/>
+<stop offset="1" stop-color="#A7ABA2"/>
+</linearGradient>
+<clipPath id="clip0_0_25">
+<rect width="45" height="34" rx="6" fill="white"/>
+</clipPath>
+</defs>
+</svg>

@@ -1,0 +1,14 @@
+{
+  "_meta": "TEST_DATA — Тестовые пороги и лимиты безопасности/триггеров для MVP и целей Фазы 2.",
+  "voice_confirm_limit_tiyin": 10000000,
+  "pending_tx_ttl_secs": 300,
+  "dedup_window_secs": 300,
+  "bill_due_soon_days": 3,
+  "default_snooze_secs": 86400,
+  "spend_anomaly_threshold_percent": 40,
+  "spend_anomaly_min_history_months": 2,
+  "spend_anomaly_min_category_tiyin": 50000000,
+  "excess_balance_min_buffer_tiyin": 100000000,
+  "excess_balance_suggest_percent": 30,
+  "mock_rail_latency_ms": 50
+}

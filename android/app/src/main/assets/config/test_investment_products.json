@@ -1,0 +1,41 @@
+{
+  "_meta": "TEST_DATA — Тестовая линейка консервативных инвестиционных и сберегательных продуктов для питча. Ставки и лимиты являются тестовыми данными.",
+  "products": [
+    {
+      "id": "uzum_flex_deposit_uzs",
+      "title_ru": "Накопительный счёт Uzum Сейф (TEST_DATA)",
+      "instrument_kind": "SAVINGS_ACCOUNT",
+      "currency": "UZS",
+      "annual_yield_bps_test": 2000,
+      "min_amount_tiyin": 1000000,
+      "max_amount_tiyin": 10000000000,
+      "term_days": 0,
+      "is_withdrawable_anytime": true,
+      "risk_label_ru": "Низкий (вклад в банке, TEST_DATA)"
+    },
+    {
+      "id": "uzum_term_deposit_12m_uzs",
+      "title_ru": "Срочный вклад «Максимум 12 мес.» (TEST_DATA)",
+      "instrument_kind": "TERM_DEPOSIT",
+      "currency": "UZS",
+      "annual_yield_bps_test": 2300,
+      "min_amount_tiyin": 50000000,
+      "max_amount_tiyin": 50000000000,
+      "term_days": 365,
+      "is_withdrawable_anytime": false,
+      "risk_label_ru": "Низкий (срочный вклад, TEST_DATA)"
+    },
+    {
+      "id": "uzum_gov_bonds_fund_uzs",
+      "title_ru": "Фонд государственных облигаций РУз (TEST_DATA)",
+      "instrument_kind": "BOND_FUND",
+      "currency": "UZS",
+      "annual_yield_bps_test": 1850,
+      "min_amount_tiyin": 10000000,
+      "max_amount_tiyin": 20000000000,
+      "term_days": 30,
+      "is_withdrawable_anytime": true,
+      "risk_label_ru": "Консервативный (облигации, TEST_DATA)"
+    }
+  ]
+}

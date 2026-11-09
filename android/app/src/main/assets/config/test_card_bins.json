@@ -1,0 +1,21 @@
+{
+  "_meta": "TEST_DATA — Тестовые диапазоны префиксов и BIN банков для MVP. Не использовать как официальный справочник ЕОПЦ/НМПЦ.",
+  "network_rules": [
+    { "network": "UZCARD", "prefixes": ["8600", "5614", "6262"] },
+    { "network": "HUMO", "prefixes": ["9860"] },
+    { "network": "VISA", "prefixes": ["4"] },
+    { "network": "MASTERCARD", "prefixes": ["51", "52", "53", "54", "55", "2221", "2720"] }
+  ],
+  "issuer_bins": [
+    { "bin_prefix": "860049", "issuer_name": "Uzum Bank (TEST_DATA)" },
+    { "bin_prefix": "986035", "issuer_name": "Uzum Bank (TEST_DATA)" },
+    { "bin_prefix": "418780", "issuer_name": "Uzum Bank (TEST_DATA)" },
+    { "bin_prefix": "860012", "issuer_name": "Kapitalbank (TEST_DATA)" },
+    { "bin_prefix": "406228", "issuer_name": "Kapitalbank (TEST_DATA)" },
+    { "bin_prefix": "424242", "issuer_name": "Monix (TEST_DATA)" },
+    { "bin_prefix": "479012", "issuer_name": "TBC Bank (TEST_DATA)" },
+    { "bin_prefix": "986018", "issuer_name": "TBC Bank (TEST_DATA)" },
+    { "bin_prefix": "440077", "issuer_name": "Tez Bank (TEST_DATA)" },
+    { "bin_prefix": "986001", "issuer_name": "Ipak Yo'li Bank (TEST_DATA)" }
+  ]
+}

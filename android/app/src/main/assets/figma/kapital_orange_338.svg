@@ -1,0 +1,12 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="338" height="213" viewBox="0 0 338 213" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path id="Flowing orange ribbon" d="M0 179.851C26.7583 150.228 61.9667 132.596 98.5833 117.785C130.975 105.089 145.762 96.6258 164.071 76.8775C195.758 40.9073 255.612 37.3808 338 50.0762V119.901C307.721 110.026 279.554 89.5728 256.317 81.1093C224.629 69.1192 196.462 82.5199 178.154 99.447C154.917 119.195 133.792 127.659 96.4708 131.891C57.7417 136.123 27.4625 153.755 0 179.851ZM0 0H0.000704167L0 0.000705298V0ZM338 213H337.999L338 212.999V213Z" fill="url(#paint0_linear_0_26)"/>
+<defs>
+<linearGradient id="paint0_linear_0_26" x1="185.9" y1="46.86" x2="260.463" y2="130.291" gradientUnits="userSpaceOnUse">
+<stop stop-color="#FFB005"/>
+<stop offset="0.25" stop-color="#FF9500"/>
+<stop offset="0.5" stop-color="#F77900"/>
+<stop offset="0.75" stop-color="#FA4900"/>
+<stop offset="1" stop-color="#6B2A20"/>
+</linearGradient>
+</defs>
+</svg>

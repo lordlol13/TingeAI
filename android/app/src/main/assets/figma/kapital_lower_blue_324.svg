@@ -1,0 +1,14 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="324" height="213" viewBox="0 0 324 213" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path id="Lower blue sweep" d="M0 179.146C46.575 124.838 80.325 120.606 132.3 118.49C188.325 110.732 253.8 141.06 324 156.576V172.093C256.5 152.344 194.4 126.954 138.375 125.543C68.175 123.427 30.375 150.934 0 191.136V179.146ZM0 0H0.000675L0 0.000705298V0ZM324 213H323.999L324 212.999V213Z" fill="url(#paint0_linear_0_24)"/>
+<defs>
+<linearGradient id="paint0_linear_0_24" x1="0" y1="0" x2="324" y2="0" gradientUnits="userSpaceOnUse">
+<stop stop-color="#2520AC"/>
+<stop offset="0.166667" stop-color="#0F85BC"/>
+<stop offset="0.333333" stop-color="#335C85"/>
+<stop offset="0.5" stop-color="#A26341"/>
+<stop offset="0.666667" stop-color="#D74F29"/>
+<stop offset="0.833333" stop-color="#16539F"/>
+<stop offset="1" stop-color="#14B8CE"/>
+</linearGradient>
+</defs>
+</svg>

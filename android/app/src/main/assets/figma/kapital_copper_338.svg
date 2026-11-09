@@ -1,0 +1,11 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="338" height="213" viewBox="0 0 338 213" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path id="Upper copper reflection" d="M237.304 0H277.442C286.596 6.34768 293.637 21.8642 284.483 19.7483C271.104 15.5166 257.021 3.52649 237.304 0ZM0 0H0.000704167L0 0.000705298V0ZM338 213H337.999L338 212.999V213Z" fill="url(#paint0_linear_0_45)"/>
+<defs>
+<linearGradient id="paint0_linear_0_45" x1="0" y1="0" x2="338" y2="0" gradientUnits="userSpaceOnUse">
+<stop stop-color="#1C2439"/>
+<stop offset="0.333333" stop-color="#4D273B"/>
+<stop offset="0.666667" stop-color="#9D3F11"/>
+<stop offset="1" stop-color="#431C1D"/>
+</linearGradient>
+</defs>
+</svg>

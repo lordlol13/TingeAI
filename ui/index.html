@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>TingeAI Wallet — Figma Pixel-Perfect Prototype</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Arimo:ital,wght@0,400;0,700;1,700&family=Inter:ital,wght@0,400;0,500;0,600;0,700;0,800;1,800&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Roboto:ital,wght@0,400;0,500;0,700;0,900;1,900&family=Share+Tech+Mono&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-card-theme="uzum">
+  <!-- Фоновое эмбиент-свечение студии, меняющееся под цвет активной карты -->
+  <div class="studio-ambient-bg">
+    <div class="ambient-spotlight"></div>
+  </div>
+
+  <div class="studio-wrapper">
+    <!-- Верхняя панель управления и индикаторов прототипа -->
+    <header class="prototype-control-bar">
+      <div class="bar-left">
+        <span class="badge-brand">TingeAI × Figma</span>
+        <div class="engine-pill" id="engine-status-pill">
+          <span class="status-indicator"></span>
+          <span id="engine-status-text">ArgonCore Live</span>
+        </div>
+      </div>
+
+      <nav class="screen-selector-nav">
+        <button type="button" class="nav-tab-btn active" data-nav-target="wallet">Wallet</button>
+        <button type="button" class="nav-tab-btn" data-nav-target="pay">Pay</button>
+        <button type="button" class="nav-tab-btn" data-nav-target="transactions">Transactions</button>
+      </nav>
+
+      <div class="bar-right">
+        <!-- Быстрый выбор одной из 5 карт -->
+        <div class="quick-card-swatches" id="quick-card-swatches">
+          <button type="button" class="swatch-btn active" data-card-idx="0" title="Uzum Bank (Purple)"><span style="background:#8b3dff"></span></button>
+          <button type="button" class="swatch-btn" data-card-idx="1" title="Kapitalbank (Gold)"><span style="background:#d18c26"></span></button>
+          <button type="button" class="swatch-btn" data-card-idx="2" title="Monix (Mint)"><span style="background:#75c8a8"></span></button>
+          <button type="button" class="swatch-btn" data-card-idx="3" title="TBC Bank (Teal)"><span style="background:#128b99"></span></button>
+          <button type="button" class="swatch-btn" data-card-idx="4" title="Tez (Black Metal)"><span style="background:#20211f"></span></button>
+        </div>
+        <button type="button" id="btn-currency-toggle" class="currency-toggle-btn" title="Переключить валюту USD / UZS">
+          <span id="currency-mode-label">USD ($)</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Смартфон с точными пропорциями и геометрией Figma (394 × 852 px) -->
+    <div class="phone-device-shell" id="phone-device">
+      <!-- Металлическая окантовка и физические кнопки смартфона (как в Figma 45:3719) -->
+      <div class="shell-power-button"></div>
+      <div class="shell-volume-rocker"></div>
+
+      <div class="phone-viewport" id="phone-viewport">
+        <!-- ====================================================================
+             1. ЭКРАН 1: WALLET DISPLAY (Figma 49:424 / 45:3719 / 45:3618...)
+             ==================================================================== -->
+        <div class="figma-screen screen-wallet active" id="view-wallet">
+          <!-- Верхний цветной закруглённый контейнер (h: 554px, w: 394px, rounded-b-[53px]) -->
+          <div class="wallet-top-container" id="wallet-top-container">
+            <!-- Радиальное свечение акцентного цвета карты (Figma Reflected accent light) -->
+            <div class="reflected-accent-light" id="reflected-accent-light"></div>
+
+            <!-- Глазок камеры и блик (Figma Camera lens + Lens reflection) -->
+            <div class="camera-lens-pin">
+              <img src="assets/figma/camera_lens.svg" alt="" class="camera-lens-svg" />
+              <img src="assets/figma/lens_reflection.svg" alt="" class="camera-reflection-svg" />
+            </div>
+
+            <!-- Верхний ряд: Аватарка профиля + Кнопка поиска -->
+            <div class="top-nav-row">
+              <div class="profile-avatar-wrap">
+                <img src="assets/figma/profile_portrait.png" alt="Profile" class="profile-avatar-img" />
+              </div>
+              <button type="button" class="search-circle-btn" id="btn-wallet-search" aria-label="Search">
+                <img src="assets/figma/search_purple.svg" alt="Search" id="wallet-search-icon" />
+              </button>
+            </div>
+
+            <!-- Заголовок "Balance" / Название активной карты при показе баланса карты -->
+            <div class="balance-meta-header">
+              <p class="balance-title-label" id="wallet-balance-label">Balance</p>
+              <div class="balance-main-amount" id="wallet-balance-amount" title="Нажмите, чтобы показать баланс активной карты на 2.5 сек">
+                $12,680.42
+              </div>
+              <!-- Бейдж месячного дохода (Figma Monthly performance: × 2.46% this month) -->
+              <div class="monthly-performance-pill" id="monthly-performance-pill">
+                <span id="monthly-performance-text">× 2.46% this month</span>
+              </div>
+            </div>
+
+            <!-- Быстрые действия: 3 круглые кнопки (Figma node 49:424 / Image 1: ↗, QR, ↘) -->
+            <div class="wallet-quick-actions-circles">
+              <button type="button" class="quick-circle-btn" id="btn-action-deposit" title="Deposit / Send">
+                <img src="assets/figma/arrow_up_right.svg" alt="Send" />
+              </button>
+              <button type="button" class="quick-circle-btn" id="btn-action-scan" title="Scan QR Code">
+                <img src="assets/figma/qr_scanner.svg" alt="Scan QR" />
+              </button>
+              <button type="button" class="quick-circle-btn" id="btn-action-withdraw" title="Withdraw / Receive">
+                <img src="assets/figma/arrow_down_right.svg" alt="Receive" />
+              </button>
+            </div>
+          </div>
+
+          <!-- Интерактивная 3D-стопка банковских карт (выступает поверх нижней дуги, z-index: 25) -->
+          <div class="stacked-cards-pocket" id="stacked-cards-pocket">
+            <!-- Карты динамически рендерятся и свайпаются -->
+            <div class="cards-carousel-container" id="cards-carousel-container"></div>
+          </div>
+
+          <!-- Нижняя белая полка под картами (Figma Card shelf + Recent Transactions, позади карт) -->
+          <div class="wallet-bottom-shelf">
+            <div class="recent-transactions-heading">
+              <span class="heading-title">Recent Transactions</span>
+              <button type="button" class="heading-view-all" id="btn-view-all-tx">View All</button>
+            </div>
+
+            <!-- Список недавних транзакций (Adobe Creative Cloud, Stripe Payout, Office Supplies) -->
+            <div class="recent-transactions-list" id="wallet-recent-transactions-list">
+              <!-- Строка 1: Adobe Creative Cloud -->
+              <div class="transaction-row-item">
+                <div class="merchant-avatar peach">
+                  <img src="assets/figma/merchant_adobe.svg" alt="Adobe" />
+                </div>
+                <div class="transaction-info">
+                  <div class="merchant-name">Adobe Creative Cloud</div>
+                  <div class="transaction-date">Today, 09:42</div>
+                </div>
+                <div class="transaction-amount outflow" id="amt-adobe">−−$9.99</div>
+              </div>
+
+              <!-- Строка 2: Stripe Payout -->
+              <div class="transaction-row-item">
+                <div class="merchant-avatar stripe-bg">
+                  <span class="stripe-word">stripe</span>
+                </div>
+                <div class="transaction-info">
+                  <div class="merchant-name">Stripe Payout</div>
+                  <div class="transaction-date">Today, 16:15</div>
+                </div>
+                <div class="transaction-amount inflow" id="amt-stripe">$ 187.50</div>
+              </div>
+
+              <!-- Строка 3: Office Supplies -->
+              <div class="transaction-row-item">
+                <div class="merchant-avatar chair-bg">
+                  <img src="assets/figma/armchair.svg" alt="Office Supplies" />
+                </div>
+                <div class="transaction-info">
+                  <div class="merchant-name">Office Supplies</div>
+                  <div class="transaction-date">​</div>
+                </div>
+                <div class="transaction-amount outflow" id="amt-office">$ 74.00</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ====================================================================
+             2. ЭКРАН 2: PAY SCREEN (Figma 50:648)
+             ==================================================================== -->
+        <div class="figma-screen screen-pay" id="view-pay">
+          <!-- Навигационная шапка Pay -->
+          <div class="screen-header-nav">
+            <button type="button" class="header-icon-btn btn-back-to-wallet" aria-label="Back">
+              <img src="assets/figma/chevron_left.svg" alt="Back" />
+            </button>
+            <h2 class="header-screen-title">Pay</h2>
+            <button type="button" class="header-icon-btn" id="btn-pay-users-icon" aria-label="Recipients">
+              <img src="assets/figma/users_round.svg" alt="Users" />
+            </button>
+          </div>
+
+          <!-- Белая плашка платежа (Figma Payment panel: rounded-[40px] h-[740px]) -->
+          <div class="pay-white-panel">
+            <!-- Селектор карты списания (Selected account pill: Mastercard / Uzum •••• 2872) -->
+            <button type="button" class="account-selector-pill" id="btn-pay-select-card">
+              <img src="assets/figma/mastercard.svg" alt="Card" class="card-brand-pill-icon" id="pay-card-brand-icon" />
+              <span class="pill-card-last4" id="pay-pill-card-last4">•••• 2872</span>
+              <img src="assets/figma/chevron_down.svg" alt="" class="pill-chevron" />
+            </button>
+
+            <!-- Блок получателя: Matteo Ricci + Change -->
+            <div class="recipient-card-row">
+              <div class="recipient-avatar-circle">
+                <div class="sprite-avatar sprite-matteo" id="pay-recipient-sprite"></div>
+              </div>
+              <div class="recipient-meta-col">
+                <div class="recipient-fullname" id="pay-recipient-fullname">Matteo Ricci</div>
+                <div class="recipient-masked-pan" id="pay-recipient-pan">1111 *** **** 1720</div>
+              </div>
+              <button type="button" class="btn-change-recipient" id="btn-change-recipient">Change</button>
+            </div>
+
+            <!-- Сумма перевода (Payment amount: $2,101.70 / Balance: $126,887.09) -->
+            <div class="payment-amount-center">
+              <div class="huge-amount-text" id="pay-huge-amount-text">$2,101.70</div>
+              <div class="balance-subtitle-text" id="pay-balance-subtitle-text">Balance: $126,887.09</div>
+            </div>
+
+            <!-- Поле заметки (Payment note: rounded-[18px] bg-[#f8f7f9] with message-square) -->
+            <label class="payment-note-field">
+              <img src="assets/figma/message_square.svg" alt="" class="note-icon" />
+              <input type="text" id="pay-note-input" placeholder="Note" maxlength="50" autocomplete="off" />
+            </label>
+
+            <!-- Цифровая клавиатура 4×3 (Numeric keypad из Figma) -->
+            <div class="numeric-keypad-grid">
+              <button type="button" class="keypad-btn" data-digit="1">1</button>
+              <button type="button" class="keypad-btn" data-digit="2">2</button>
+              <button type="button" class="keypad-btn" data-digit="3">3</button>
+              <button type="button" class="keypad-btn" data-digit="4">4</button>
+              <button type="button" class="keypad-btn" data-digit="5">5</button>
+              <button type="button" class="keypad-btn" data-digit="6">6</button>
+              <button type="button" class="keypad-btn" data-digit="7">7</button>
+              <button type="button" class="keypad-btn" data-digit="8">8</button>
+              <button type="button" class="keypad-btn" data-digit="9">9</button>
+              <div class="keypad-empty-slot"></div>
+              <button type="button" class="keypad-btn" data-digit="0">0</button>
+              <button type="button" class="keypad-btn keypad-delete-btn" id="btn-keypad-delete" aria-label="Delete">
+                <img src="assets/figma/delete_key.svg" alt="Delete" />
+              </button>
+            </div>
+
+            <!-- Чёрная кнопка Send (Send payment: rounded-[100px] bg-[#151515]) -->
+            <button type="button" class="btn-send-payment" id="btn-send-payment">
+              Send
+            </button>
+          </div>
+        </div>
+
+        <!-- ====================================================================
+             3. ЭКРАН 3: TRANSACTIONS (Figma 50:542)
+             ==================================================================== -->
+        <div class="figma-screen screen-transactions" id="view-transactions">
+          <!-- Навигационная шапка Transactions -->
+          <div class="screen-header-nav">
+            <button type="button" class="header-icon-btn btn-back-to-wallet" aria-label="Back">
+              <img src="assets/figma/chevron_left.svg" alt="Back" />
+            </button>
+            <h2 class="header-screen-title">Transactions</h2>
+            <button type="button" class="header-icon-btn" id="btn-toggle-search-tx" aria-label="Search">
+              <img src="assets/figma/search_dark.svg" alt="Search" />
+            </button>
+          </div>
+
+          <!-- Поле поиска по истории (появляется по клику на лупу) -->
+          <div class="tx-search-input-wrap hidden" id="tx-search-input-wrap">
+            <input type="search" id="tx-filter-search-input" placeholder="Search by recipient or amount..." />
+          </div>
+
+          <!-- Селектор карты (Selected account pill: Mastercard •••• 2872) -->
+          <div class="tx-account-selector-row">
+            <button type="button" class="account-selector-pill" id="btn-tx-filter-card">
+              <img src="assets/figma/mastercard.svg" alt="Card" class="card-brand-pill-icon" id="tx-card-brand-icon" />
+              <span class="pill-card-last4" id="tx-pill-card-last4">•••• 2872</span>
+              <img src="assets/figma/chevron_down.svg" alt="" class="pill-chevron" />
+            </button>
+          </div>
+
+          <!-- Сгруппированная история транзакций (Figma Transaction history) -->
+          <div class="transaction-history-scroll" id="transaction-history-scroll">
+            <!-- Group: Today -->
+            <div class="tx-group-block" id="group-today">
+              <div class="tx-group-date-label">Today</div>
+              <div class="tx-cards-group">
+                <!-- Eva Novak -->
+                <div class="tx-history-card">
+                  <div class="tx-card-avatar-wrap">
+                    <div class="sprite-avatar sprite-eva"></div>
+                  </div>
+                  <div class="tx-card-info">
+                    <div class="tx-card-title">Eva Novak</div>
+                    <div class="tx-card-status">
+                      <span>Received</span>
+                      <img src="assets/figma/alarm_clock.svg" alt="" class="alarm-clock-icon" />
+                    </div>
+                  </div>
+                  <div class="tx-card-amount inflow">+$5,710.20</div>
+                </div>
+
+                <!-- Binance -->
+                <div class="tx-history-card">
+                  <div class="tx-card-avatar-wrap">
+                    <div class="sprite-avatar sprite-binance"></div>
+                  </div>
+                  <div class="tx-card-info">
+                    <div class="tx-card-title">Binance</div>
+                    <div class="tx-card-status">
+                      <span>Received</span>
+                      <img src="assets/figma/alarm_clock.svg" alt="" class="alarm-clock-icon" />
+                    </div>
+                  </div>
+                  <div class="tx-card-amount inflow">+$714.00</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Group: Yesterday -->
+            <div class="tx-group-block" id="group-yesterday">
+              <div class="tx-group-date-label">Yesterday</div>
+              <div class="tx-cards-group">
+                <!-- Henrik Jansen -->
+                <div class="tx-history-card">
+                  <div class="tx-card-avatar-wrap">
+                    <div class="sprite-avatar sprite-henrik"></div>
+                  </div>
+                  <div class="tx-card-info">
+                    <div class="tx-card-title">Henrik Jansen</div>
+                    <div class="tx-card-status">
+                      <span>Received</span>
+                      <img src="assets/figma/alarm_clock.svg" alt="" class="alarm-clock-icon" />
+                    </div>
+                  </div>
+                  <div class="tx-card-amount inflow">+$428.00</div>
+                </div>
+
+                <!-- Multiplex -->
+                <div class="tx-history-card">
+                  <div class="tx-card-avatar-wrap">
+                    <div class="sprite-avatar sprite-multiplex"></div>
+                  </div>
+                  <div class="tx-card-info">
+                    <div class="tx-card-title">Multiplex</div>
+                    <div class="tx-card-status">
+                      <span>Paid</span>
+                      <img src="assets/figma/alarm_clock.svg" alt="" class="alarm-clock-icon" />
+                    </div>
+                  </div>
+                  <div class="tx-card-amount outflow">-$124.55</div>
+                </div>
+
+                <!-- Nike -->
+                <div class="tx-history-card">
+                  <div class="tx-card-avatar-wrap">
+                    <div class="sprite-avatar sprite-nike"></div>
+                  </div>
+                  <div class="tx-card-info">
+                    <div class="tx-card-title">Nike</div>
+                    <div class="tx-card-status">
+                      <span>Paid</span>
+                      <img src="assets/figma/alarm_clock.svg" alt="" class="alarm-clock-icon" />
+                    </div>
+                  </div>
+                  <div class="tx-card-amount outflow">-$328.96</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Group: 19 November -->
+            <div class="tx-group-block" id="group-19nov">
+              <div class="tx-group-date-label">19 November</div>
+              <div class="tx-cards-group">
+                <!-- Matteo Ricci -->
+                <div class="tx-history-card">
+                  <div class="tx-card-avatar-wrap">
+                    <div class="sprite-avatar sprite-matteo"></div>
+                  </div>
+                  <div class="tx-card-info">
+                    <div class="tx-card-title">Matteo Ricci</div>
+                    <div class="tx-card-status">
+                      <span>Received</span>
+                      <img src="assets/figma/alarm_clock.svg" alt="" class="alarm-clock-icon" />
+                    </div>
+                  </div>
+                  <div class="tx-card-amount inflow">+$548.00</div>
+                </div>
+
+                <!-- Megogo -->
+                <div class="tx-history-card">
+                  <div class="tx-card-avatar-wrap">
+                    <div class="sprite-avatar sprite-megogo"></div>
+                  </div>
+                  <div class="tx-card-info">
+                    <div class="tx-card-title">Megogo</div>
+                    <div class="tx-card-status">
+                      <span>Received</span>
+                      <img src="assets/figma/alarm_clock.svg" alt="" class="alarm-clock-icon" />
+                    </div>
+                  </div>
+                  <div class="tx-card-amount outflow">-$847.20</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ====================================================================
+             НИЖНИЙ НАВИГАЦИОННЫЙ ДОК (Figma 49:507 / 45:3723 Navigation dock)
+             ==================================================================== -->
+        <nav class="figma-navigation-dock" id="figma-navigation-dock">
+          <div class="dock-pill-track">
+            <!-- Таб 1: Wallet tab active (темная иконка с белой картой) -->
+            <button type="button" class="dock-nav-tab active" data-tab-screen="wallet" title="Wallet">
+              <div class="dock-wallet-icon-box">
+                <div class="wallet-card-white-shape"></div>
+                <div class="wallet-card-slot-line"></div>
+              </div>
+            </button>
+
+            <!-- Таб 2: History tab (часы) -->
+            <button type="button" class="dock-nav-tab" data-tab-screen="transactions" title="Transactions">
+              <img src="assets/figma/history_tab.svg" alt="Transactions" class="dock-tab-svg" />
+            </button>
+
+            <!-- Таб 3: Assistant tab (четырёхконечная звезда) -->
+            <button type="button" class="dock-nav-tab assistant-sparkle-tab" id="btn-open-assistant-dock" title="AI Assistant">
+              <img src="assets/figma/assistant_tab.svg" alt="Assistant" class="dock-tab-svg sparkle-icon" />
+            </button>
+
+            <!-- Таб 4: Transfer tab (стрелки) -->
+            <button type="button" class="dock-nav-tab" data-tab-screen="pay" title="Pay / Transfer">
+              <img src="assets/figma/arrow_right_left_nav.svg" alt="Pay" class="dock-tab-svg" />
+            </button>
+          </div>
+        </nav>
+
+        <!-- Нижняя жестовая полоса (Figma Gesture bar) -->
+        <div class="phone-gesture-bar"></div>
+
+        <!-- ====================================================================
+             МОДАЛЬНАЯ ШТОРКА ИИ-АССИСТЕНТА TINGEAI
+             ==================================================================== -->
+        <div class="assistant-modal-backdrop hidden" id="assistant-modal-backdrop">
+          <div class="assistant-bottom-sheet">
+            <div class="sheet-drag-handle"></div>
+            <div class="sheet-title-row">
+              <div class="sheet-title-left">
+                <img src="assets/figma/assistant_tab.svg" alt="" class="sheet-sparkle-logo" />
+                <div>
+                  <h3>TingeAI Assistant</h3>
+                  <p class="sheet-sub">Русские финансовые команды Tier 0</p>
+                </div>
+              </div>
+              <button type="button" class="sheet-close-btn" id="btn-close-assistant">✕</button>
+            </div>
+
+            <!-- Чипы быстрых команд -->
+            <div class="quick-commands-carousel">
+              <button type="button" class="cmd-pill-chip" data-preset="Узум, скинь папе 50 тысяч сум">«Скинь папе 50 000 сум»</button>
+              <button type="button" class="cmd-pill-chip" data-preset="переведи маттео 150000 сум">«Переведи Маттео 150 000 сум»</button>
+              <button type="button" class="cmd-pill-chip" data-preset="сколько я потратил в этом месяце">«Сколько я потратил в этом месяце?»</button>
+            </div>
+
+            <!-- Поле ввода команды -->
+            <div class="command-input-row">
+              <input type="text" id="assistant-text-input" placeholder="Введите команду на русском..." value="Узум, скинь папе 50 тысяч сум" />
+              <button type="button" class="btn-execute-cmd" id="btn-execute-cmd">Отправить</button>
+            </div>
+
+            <!-- Результат разбора и подтверждение -->
+            <div class="assistant-response-area hidden" id="assistant-response-area"></div>
+          </div>
+        </div>
+
+        <!-- Всплывающий тост об успешной операции -->
+        <div class="toast-notification hidden" id="wallet-toast"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

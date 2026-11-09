@@ -1,0 +1,11 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="324" height="213" viewBox="0 0 324 213" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path id="Upper blue seam" d="M242.325 0H245.7C260.55 22.5695 290.925 38.7914 324 40.9073V43.0232C284.85 40.202 259.2 25.3907 242.325 0ZM0 0H0.000675L0 0.000705298V0ZM324 213H323.999L324 212.999V213Z" fill="url(#paint0_linear_0_46)"/>
+<defs>
+<linearGradient id="paint0_linear_0_46" x1="0" y1="0" x2="324" y2="0" gradientUnits="userSpaceOnUse">
+<stop stop-color="#202AC1"/>
+<stop offset="0.333333" stop-color="#2565BE"/>
+<stop offset="0.666667" stop-color="#A9A7B7"/>
+<stop offset="1" stop-color="#173953"/>
+</linearGradient>
+</defs>
+</svg>

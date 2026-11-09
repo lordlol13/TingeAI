@@ -1,0 +1,36 @@
+{
+  "_meta": "TEST_DATA — Тестовый allowlist пакетов и шаблоны русских уведомлений банков/ЖКУ.",
+  "allowed_source_packages": [
+    "uz.uzumbank.mobile",
+    "uz.dida.payme",
+    "air.com.ssdsoftwaresolutions.clickuz",
+    "com.google.android.apps.messaging"
+  ],
+  "expense_patterns": [
+    {
+      "id": "uzcard_humo_spend_ru",
+      "regex": "(?i)(?:оплата|списание|покупка)\\s*:?\\s*([0-9][0-9\\s.,]*)\\s*(?:сум|uzs).*?карт[аы]\\s*(?:\\*+|\\.\\.\\.)?([0-9]{4})\\s*(?:,|:|-)?\\s*([^.\\n]+)",
+      "amount_group": 1,
+      "card_last4_group": 2,
+      "merchant_group": 3
+    }
+  ],
+  "incoming_bill_patterns": [
+    {
+      "id": "utility_bill_ru",
+      "regex": "(?i)сч[её]т\\s+за\\s+([^:\\n0-9]+?)\\s*(?:на\\s+сумму|:)?\\s*([0-9][0-9\\s.,]*)\\s*(?:сум|uzs)",
+      "merchant_group": 1,
+      "amount_group": 2,
+      "default_category": "UTILITIES"
+    }
+  ],
+  "merchant_category_keywords": [
+    { "keyword_ru": "яндекс такси", "category": "TAXI" },
+    { "keyword_ru": "такси", "category": "TAXI" },
+    { "keyword_ru": "uklon", "category": "TAXI" },
+    { "keyword_ru": "корзинка", "category": "GROCERIES" },
+    { "keyword_ru": "газ", "category": "UTILITIES" },
+    { "keyword_ru": "свет", "category": "UTILITIES" },
+    { "keyword_ru": "аренда", "category": "RENT" }
+  ]
+}

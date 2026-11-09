@@ -1,0 +1,13 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="338" height="213" viewBox="0 0 338 213" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path id="Amber crest" d="M96.4708 117.785C130.975 106.5 145.762 96.6258 164.071 76.8775C194.35 43.7285 251.387 38.7914 338 50.0762V64.1821C267.583 47.9603 216.179 47.9603 188.012 64.8874C162.662 79.6987 157.029 95.2152 138.721 105.089C125.342 111.437 109.85 114.964 96.4708 117.785ZM0 0H0.000704167L0 0.000705298V0ZM338 213H337.999L338 212.999V213Z" fill="url(#paint0_linear_0_25)"/>
+<defs>
+<linearGradient id="paint0_linear_0_25" x1="104.78" y1="127.8" x2="139.758" y2="170.816" gradientUnits="userSpaceOnUse">
+<stop stop-color="#09A076"/>
+<stop offset="0.2" stop-color="#9C9D1A"/>
+<stop offset="0.4" stop-color="#FFC224"/>
+<stop offset="0.6" stop-color="#FF9B00"/>
+<stop offset="0.8" stop-color="#E66E00"/>
+<stop offset="1" stop-color="#FFBB21"/>
+</linearGradient>
+</defs>
+</svg>
