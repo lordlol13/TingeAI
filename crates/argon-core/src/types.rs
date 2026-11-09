@@ -1,5 +1,12 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct CoreInfo {
+    pub version: String,
+    pub schema_version: u32,
+    pub experimental_enabled: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum CardNetwork {
     Uzcard,
@@ -70,24 +77,47 @@ pub struct ContactRecord {
     pub aliases_ru: Vec<String>,
 }
 
+#[cfg(not(feature = "experimental"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum TxOrigin {
     Voice,
     Text,
     ChatSuggestion,
-    RecurringAuto,
-    QrOrOcrBill,
-    SavingsTransfer,
-    InvestmentDeposit,
+    RecurringReminder,
 }
 
+#[cfg(not(feature = "experimental"))]
 impl TxOrigin {
     pub fn as_str(&self) -> &'static str {
         match self {
             TxOrigin::Voice => "VOICE",
             TxOrigin::Text => "TEXT",
             TxOrigin::ChatSuggestion => "CHAT_SUGGESTION",
-            TxOrigin::RecurringAuto => "RECURRING_AUTO",
+            TxOrigin::RecurringReminder => "RECURRING_REMINDER",
+        }
+    }
+}
+
+#[cfg(feature = "experimental")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum TxOrigin {
+    Voice,
+    Text,
+    ChatSuggestion,
+    RecurringReminder,
+    QrOrOcrBill,
+    SavingsTransfer,
+    InvestmentDeposit,
+}
+
+#[cfg(feature = "experimental")]
+impl TxOrigin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TxOrigin::Voice => "VOICE",
+            TxOrigin::Text => "TEXT",
+            TxOrigin::ChatSuggestion => "CHAT_SUGGESTION",
+            TxOrigin::RecurringReminder => "RECURRING_REMINDER",
             TxOrigin::QrOrOcrBill => "QR_OR_OCR_BILL",
             TxOrigin::SavingsTransfer => "SAVINGS_TRANSFER",
             TxOrigin::InvestmentDeposit => "INVESTMENT_DEPOSIT",
@@ -144,6 +174,7 @@ pub enum IngestOutcome {
     },
     DuplicateIgnored,
     UnmatchedNotification,
+    IgnoredNotAllowed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
@@ -179,6 +210,7 @@ pub struct RecurringBill {
     pub id: String,
     pub title: String,
     pub category: String,
+    pub recipient_display: String,
     pub recipient_token: String,
     pub expected_amount_tiyin: i64,
     pub due_day_of_month: i32,
@@ -206,6 +238,7 @@ pub struct TransactionRecord {
     pub occurred_at: i64,
 }
 
+#[cfg(feature = "experimental")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct SavingsGoal {
     pub id: String,
@@ -216,6 +249,7 @@ pub struct SavingsGoal {
     pub created_at: i64,
 }
 
+#[cfg(feature = "experimental")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct ExcessBalanceSuggestion {
     pub goal_id: String,
@@ -226,6 +260,7 @@ pub struct ExcessBalanceSuggestion {
     pub pending_tx: PendingTransaction,
 }
 
+#[cfg(feature = "experimental")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct InvestmentProduct {
     pub id: String,
@@ -240,6 +275,7 @@ pub struct InvestmentProduct {
     pub risk_label_ru: String,
 }
 
+#[cfg(feature = "experimental")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct InvestmentPosition {
     pub id: String,
@@ -251,6 +287,7 @@ pub struct InvestmentPosition {
     pub opened_at: i64,
 }
 
+#[cfg(feature = "experimental")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct PortfolioSummary {
     pub total_principal_tiyin: i64,
@@ -258,6 +295,7 @@ pub struct PortfolioSummary {
     pub positions: Vec<InvestmentPosition>,
 }
 
+#[cfg(feature = "experimental")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct SoliqQrReceipt {
     pub fiscal_drive_id: String,
@@ -267,6 +305,7 @@ pub struct SoliqQrReceipt {
     pub total_amount_tiyin: i64,
 }
 
+#[cfg(feature = "experimental")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct ScannedBillResult {
     pub scanned_bill_id: String,
@@ -278,6 +317,23 @@ pub struct ScannedBillResult {
     pub pending_tx: PendingTransaction,
 }
 
+#[cfg(not(feature = "experimental"))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum ParsedCommandIntent {
+    Transfer {
+        recipient_alias_ru: String,
+        amount_tiyin: i64,
+    },
+    PayBill {
+        bill_query_ru: String,
+        amount_tiyin: i64,
+    },
+    QuerySpend {
+        category: String,
+    },
+}
+
+#[cfg(feature = "experimental")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum ParsedCommandIntent {
     Transfer {
@@ -320,4 +376,129 @@ pub enum VoiceConfirmationDecision {
     Confirmed,
     Cancelled,
     Unclear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum ParseTier {
+    Tier0,
+    Tier1 { model_id: String, latency_ms: u32 },
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum CommandProposal {
+    PaymentProposed {
+        pending_tx: PendingTransaction,
+        summary_ru: String,
+        tier: ParseTier,
+    },
+    SpendSummary {
+        category: String,
+        total_amount_tiyin: i64,
+        summary_ru: String,
+        tier: ParseTier,
+    },
+    Disambiguation {
+        alias: String,
+        candidates: Vec<ContactCandidate>,
+        amount_tiyin: i64,
+        tier: ParseTier,
+    },
+    NeedsClarification {
+        question_ru: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, uniffi::Enum)]
+pub enum SpeakerDecision {
+    Owner { score: f32 },
+    NotOwner { score: f32 },
+    NoProfile,
+    ModelMismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct SpeakerEnrollmentState {
+    pub samples_collected: u32,
+    pub samples_required: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, uniffi::Record)]
+pub struct SpeakerProfileInfo {
+    pub model_id: String,
+    pub dim: u32,
+    pub samples: u32,
+    pub threshold: f32,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, uniffi::Record)]
+pub struct LlmParams {
+    pub n_ctx: u32,
+    pub n_threads: u32,
+    pub max_tokens: u32,
+    pub temperature: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct LlmInfo {
+    pub model_id: String,
+    pub prompt_version: String,
+    pub n_ctx: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum LlmStatus {
+    NotLoaded,
+    Loading,
+    Ready { model_id: String },
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct NetworkEvent {
+    pub id: i64,
+    pub host: String,
+    pub purpose: String,
+    pub bytes: i64,
+    pub ts: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum ModelKind {
+    Llm,
+    Stt,
+    Vad,
+    SpeakerEmbedding,
+}
+
+impl ModelKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModelKind::Llm => "LLM",
+            ModelKind::Stt => "STT",
+            ModelKind::Vad => "VAD",
+            ModelKind::SpeakerEmbedding => "SPEAKER_EMBEDDING",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "LLM" => ModelKind::Llm,
+            "STT" => ModelKind::Stt,
+            "VAD" => ModelKind::Vad,
+            _ => ModelKind::SpeakerEmbedding,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct ModelRecord {
+    pub id: String,
+    pub kind: ModelKind,
+    pub path: String,
+    pub sha256: String,
+    pub size_bytes: i64,
+    pub license: String,
+    pub registered_at: i64,
 }

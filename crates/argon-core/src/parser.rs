@@ -1,9 +1,11 @@
 use crate::card::{mask_balance_in_text, mask_pan_in_text};
+use crate::chat_templates::format_new_bill_detected_ru;
 use crate::config::NotificationRulesConfig;
 use crate::error::CoreError;
 use crate::types::IngestOutcome;
 use regex::Regex;
 use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -26,7 +28,7 @@ pub fn extract_all_uzs_amounts_as_tiyin(raw_text: &str) -> Vec<i64> {
     static NUM_RE: OnceLock<Regex> = OnceLock::new();
     let num_re = NUM_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(\d+(?:[ \u{00a0}]\d{3})*(?:[.,]\d+)?)\s*(тыс(?:яч[аиу]?)?|млн|миллион(?:а|ов)?)?",
+            r"(?i)(\d+(?:[ \u{00a0}]\d{3})*(?:[.,]\d+)?)\s*(тыс(?:яч[аиу]?)?|тыщ[аиу]?|к\b|млн|миллион(?:а|ов)?|лям(?:а|ов)?)?",
         )
         .expect("valid numeric amount regex")
     });
@@ -34,13 +36,19 @@ pub fn extract_all_uzs_amounts_as_tiyin(raw_text: &str) -> Vec<i64> {
     let mut results = Vec::new();
     let lower = raw_text.to_lowercase().replace('ё', "е");
 
-    // 1. Числовые записи с возможными множителями (тыс / тысяч / млн / миллион)
+    // 1. Числовые записи с возможными множителями (тыс / тысяч / тыщ / к / млн / миллион / лям)
     for cap in num_re.captures_iter(&lower) {
         let raw_num = cap[1].replace([' ', '\u{00a0}'], "").replace(',', ".");
         if let Ok(val) = raw_num.parse::<f64>() {
             let mult = match cap.get(2).map(|m| m.as_str()) {
-                Some(m) if m.starts_with("тыс") => 1_000.0,
-                Some(m) if m.starts_with("млн") || m.starts_with("миллион") => 1_000_000.0,
+                Some(m) if m.starts_with("тыс") || m.starts_with("тыщ") || m == "к" => 1_000.0,
+                Some(m)
+                    if m.starts_with("млн")
+                        || m.starts_with("миллион")
+                        || m.starts_with("лям") =>
+                {
+                    1_000_000.0
+                }
                 _ => 1.0,
             };
             let tiyin = (val * mult * 100.0).round() as i64;
@@ -94,17 +102,31 @@ fn parse_russian_word_amounts_to_tiyin(text_lower: &str) -> Vec<i64> {
                 total_uzs += 500.0;
                 in_number = true;
             }
-            "тысяча" | "тысячи" | "тысячу" | "тысяч" | "тыс" => {
+            "тысяча" | "тысячу" | "тыща" | "тыщу" => {
                 let base = if current_group == 0.0 { 1.0 } else { current_group };
                 total_uzs += base * 1_000.0;
                 current_group = 0.0;
                 in_number = true;
             }
-            "миллион" | "миллиона" | "миллионов" | "млн" => {
+            "тысячи" | "тысяч" | "тыс" | "тыщ" | "тыщи" => {
+                if current_group > 0.0 {
+                    total_uzs += current_group * 1_000.0;
+                    current_group = 0.0;
+                    in_number = true;
+                }
+            }
+            "миллион" | "лям" => {
                 let base = if current_group == 0.0 { 1.0 } else { current_group };
                 total_uzs += base * 1_000_000.0;
                 current_group = 0.0;
                 in_number = true;
+            }
+            "миллиона" | "миллионов" | "млн" | "ляма" | "лямов" => {
+                if current_group > 0.0 {
+                    total_uzs += current_group * 1_000_000.0;
+                    current_group = 0.0;
+                    in_number = true;
+                }
             }
             w => {
                 if let Some(val) = russian_word_to_number(w) {
@@ -175,12 +197,33 @@ pub fn classify_merchant_ru(merchant: &str, rules: &NotificationRulesConfig) -> 
 /// Обрабатывает входящее уведомление (Tier 0):
 /// 1. Проверяет allowlist пакетов (п. 5).
 /// 2. Маскирует полные номера карт до записи (п. 6).
-/// 3. Дедуплицирует операции по (amount_tiyin, card_last4, dedup_window_secs) (п. 7).
+/// 3. Дедуплицирует операции по (amount_tiyin, card_last4, dedup_window_secs, source_channel) (п. 7, F3.4).
 pub fn ingest_notification(
     conn: &Connection,
     rules: &NotificationRulesConfig,
     dedup_window_secs: i64,
     source_package: &str,
+    raw_text: &str,
+    timestamp: i64,
+) -> Result<IngestOutcome, CoreError> {
+    ingest_notification_with_title(
+        conn,
+        rules,
+        dedup_window_secs,
+        source_package,
+        None,
+        raw_text,
+        timestamp,
+    )
+}
+
+/// Обрабатывает входящее уведомление с учётом `title` (отправителя SMS, F3.3–F3.6).
+pub fn ingest_notification_with_title(
+    conn: &Connection,
+    rules: &NotificationRulesConfig,
+    dedup_window_secs: i64,
+    source_package: &str,
+    title: Option<&str>,
     raw_text: &str,
     timestamp: i64,
 ) -> Result<IngestOutcome, CoreError> {
@@ -194,13 +237,91 @@ pub fn ingest_notification(
         });
     }
 
+    let is_sms_app = rules
+        .sms_app_packages
+        .iter()
+        .any(|pkg| pkg == source_package)
+        || source_package == "com.google.android.apps.messaging";
+
+    // F3.3: Sender-фильтр для SMS-приложений — отбрасываем ДО любого хранения в БД
+    if is_sms_app {
+        if let Some(sender_title) = title {
+            let sender_trimmed = sender_title.trim();
+            if !rules.allowed_sms_senders.is_empty()
+                && !rules
+                    .allowed_sms_senders
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(sender_trimmed))
+            {
+                return Ok(IngestOutcome::IgnoredNotAllowed);
+            }
+        }
+    }
+
+    let source_channel = if is_sms_app { "SMS" } else { "PUSH" };
+    ingest_text_internal(
+        conn,
+        rules,
+        dedup_window_secs,
+        source_channel,
+        Some(source_package),
+        raw_text,
+        timestamp,
+    )
+}
+
+/// Обрабатывает текст, которым пользователь поделился вручную через системное меню Share (`source_channel = "SHARE"`, F3.8).
+pub fn ingest_shared_text(
+    conn: &Connection,
+    rules: &NotificationRulesConfig,
+    dedup_window_secs: i64,
+    raw_text: &str,
+    timestamp: i64,
+) -> Result<IngestOutcome, CoreError> {
+    ingest_text_internal(
+        conn,
+        rules,
+        dedup_window_secs,
+        "SHARE",
+        None,
+        raw_text,
+        timestamp,
+    )
+}
+
+fn record_ingest_event(
+    conn: &Connection,
+    source_channel: &str,
+    source_package: Option<&str>,
+    raw_hash: &str,
+    outcome_str: &str,
+    received_at: i64,
+) -> Result<(), CoreError> {
+    let ev_id = Uuid::new_v4().to_string();
+    let pkg = source_package.unwrap_or("android.intent.action.SEND");
+    conn.execute(
+        "INSERT INTO ingest_events (id, source_channel, source_package, raw_hash, outcome, received_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![ev_id, source_channel, pkg, raw_hash, outcome_str, received_at],
+    )?;
+    Ok(())
+}
+
+fn ingest_text_internal(
+    conn: &Connection,
+    rules: &NotificationRulesConfig,
+    dedup_window_secs: i64,
+    source_channel: &str,
+    source_package: Option<&str>,
+    raw_text: &str,
+    timestamp: i64,
+) -> Result<IngestOutcome, CoreError> {
+    let raw_hash = hex::encode(Sha256::digest(raw_text.as_bytes()));
     let masked_text = mask_balance_in_text(&mask_pan_in_text(raw_text));
 
-    // 1. Проверяем шаблоны списаний/расходов
+    // 1. Проверяем шаблоны списаний/расходов (скомпилированы при инициализации, F0.8)
     for pat in &rules.expense_patterns {
-        let re = Regex::new(&pat.regex).map_err(|e| CoreError::ConfigError {
-            reason: format!("Некорректный regex {}: {e}", pat.id),
-        })?;
+        let re = pat.regex()?;
         if let Some(caps) = re.captures(raw_text) {
             let amount_str = caps
                 .get(pat.amount_group)
@@ -221,21 +342,53 @@ pub fn ingest_notification(
             };
             verify_amount_in_text(amount_tiyin, raw_text)?;
 
-            // Проверка дубликатов (SMS + Push за одну операцию) (п. 7)
+            // F3.4: Дедупликация:
+            // - дубль, если в окне dedup_window_secs есть запись с той же суммой и last4 из ДРУГОГО канала (SMS vs PUSH, T3.4a)
+            // - либо повторная отправка того же уведомления с тем же raw_hash и тем же timestamp
+            // - две одинаковые покупки через одно приложение с разницей 60 с записываются как 2 операции (T3.4b)
             let min_ts = timestamp - dedup_window_secs;
             let max_ts = timestamp + dedup_window_secs;
             let existing_count: i64 = conn.query_row(
                 "SELECT count(*) FROM transactions
                  WHERE amount_tiyin = ?1
                    AND card_last4 = ?2
-                   AND occurred_at BETWEEN ?3 AND ?4",
-                params![amount_tiyin, card_last4, min_ts, max_ts],
+                   AND occurred_at BETWEEN ?3 AND ?4
+                   AND (
+                       source_channel != ?5
+                       OR (source_channel = ?5 AND raw_hash = ?6 AND occurred_at = ?7)
+                   )",
+                params![
+                    amount_tiyin,
+                    card_last4,
+                    min_ts,
+                    max_ts,
+                    source_channel,
+                    raw_hash,
+                    timestamp
+                ],
                 |row| row.get(0),
             )?;
 
             if existing_count > 0 {
+                record_ingest_event(
+                    conn,
+                    source_channel,
+                    source_package,
+                    &raw_hash,
+                    "DUPLICATE_IGNORED",
+                    timestamp,
+                )?;
                 return Ok(IngestOutcome::DuplicateIgnored);
             }
+
+            // F3.6: Привязка transactions.card_id по last4 к карте пользователя
+            let matched_card_id: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM cards WHERE card_last4 = ?1 ORDER BY is_default DESC, created_at ASC LIMIT 1",
+                    params![card_last4],
+                    |r| r.get(0),
+                )
+                .ok();
 
             let category = classify_merchant_ru(merchant, rules);
             let tx_id = Uuid::new_v4().to_string();
@@ -243,17 +396,29 @@ pub fn ingest_notification(
             conn.execute(
                 "INSERT INTO transactions (
                     id, card_id, card_last4, direction, amount_tiyin, currency,
-                    category, merchant_or_recipient, raw_source_masked, status, occurred_at
-                ) VALUES (?1, NULL, ?2, 'OUTFLOW', ?3, 'UZS', ?4, ?5, ?6, 'COMPLETED', ?7)",
+                    category, merchant_or_recipient, source_channel, raw_hash, raw_source_masked, status, occurred_at
+                ) VALUES (?1, ?2, ?3, 'OUTFLOW', ?4, 'UZS', ?5, ?6, ?7, ?8, ?9, 'COMPLETED', ?10)",
                 params![
                     tx_id,
+                    matched_card_id,
                     card_last4,
                     amount_tiyin,
                     category,
                     mask_pan_in_text(merchant),
+                    source_channel,
+                    raw_hash,
                     masked_text,
                     timestamp
                 ],
+            )?;
+
+            record_ingest_event(
+                conn,
+                source_channel,
+                source_package,
+                &raw_hash,
+                "RECORDED_EXPENSE",
+                timestamp,
             )?;
 
             return Ok(IngestOutcome::RecordedExpense {
@@ -266,9 +431,7 @@ pub fn ingest_notification(
 
     // 2. Проверяем шаблоны входящих счетов (ЖКУ и др.) -> карточка в чате
     for bill_pat in &rules.incoming_bill_patterns {
-        let re = Regex::new(&bill_pat.regex).map_err(|e| CoreError::ConfigError {
-            reason: format!("Некорректный regex {}: {e}", bill_pat.id),
-        })?;
+        let re = bill_pat.regex()?;
         if let Some(caps) = re.captures(raw_text) {
             let merchant = caps
                 .get(bill_pat.merchant_group)
@@ -293,14 +456,19 @@ pub fn ingest_notification(
                 |r| r.get(0),
             )?;
             if suppressed > 0 {
+                record_ingest_event(
+                    conn,
+                    source_channel,
+                    source_package,
+                    &raw_hash,
+                    "UNMATCHED",
+                    timestamp,
+                )?;
                 return Ok(IngestOutcome::UnmatchedNotification);
             }
 
             let chat_id = Uuid::new_v4().to_string();
-            let amount_uzs = amount_tiyin / 100;
-            let body_text = format!(
-                "Увидел счёт за «{merchant}» на {amount_uzs} сум — оплатить сейчас?"
-            );
+            let body_text = format_new_bill_detected_ru(merchant, amount_tiyin);
             let payload_json = serde_json::json!({
                 "merchant": merchant,
                 "amount_tiyin": amount_tiyin,
@@ -322,6 +490,15 @@ pub fn ingest_notification(
                 ],
             )?;
 
+            record_ingest_event(
+                conn,
+                source_channel,
+                source_package,
+                &raw_hash,
+                "DETECTED_INCOMING_BILL",
+                timestamp,
+            )?;
+
             return Ok(IngestOutcome::DetectedIncomingBill {
                 chat_item_id: chat_id,
                 merchant: merchant.to_string(),
@@ -330,5 +507,13 @@ pub fn ingest_notification(
         }
     }
 
+    record_ingest_event(
+        conn,
+        source_channel,
+        source_package,
+        &raw_hash,
+        "UNMATCHED",
+        timestamp,
+    )?;
     Ok(IngestOutcome::UnmatchedNotification)
 }

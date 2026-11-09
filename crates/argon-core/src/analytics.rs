@@ -1,17 +1,34 @@
-//! EXPERIMENTAL: Вне MVP (включается только через Cargo feature `experimental`).
+//! Аналитика расходов за текущий месяц с учётом часового пояса Узбекистана (UTC+5, `tz_offset_secs = 18000`, F3.9).
 
 use crate::error::CoreError;
 use crate::types::{CategorySpendSummary, TransactionRecord};
-use chrono::{Datelike, TimeZone, Utc};
+use chrono::{Datelike, FixedOffset, TimeZone, Utc};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 
-/// Возвращает сводку расходов по категориям за текущий календарный месяц (UTC).
+pub const DEFAULT_UZ_TZ_OFFSET_SECS: i32 = 18_000; // UTC+5
+
+/// Возвращает сводку расходов по категориям за текущий календарный месяц по часовому поясу Ташкента (`tz_offset_secs = 18000`).
 pub fn get_monthly_spend_by_category(
     conn: &Connection,
     now_ts: i64,
 ) -> Result<Vec<CategorySpendSummary>, CoreError> {
-    let now_dt = Utc.timestamp_opt(now_ts, 0).single().unwrap_or_default();
+    get_monthly_spend_by_category_with_tz(conn, now_ts, DEFAULT_UZ_TZ_OFFSET_SECS)
+}
+
+/// Возвращает сводку расходов по категориям за текущий календарный месяц с заданным `tz_offset_secs` (F3.9).
+pub fn get_monthly_spend_by_category_with_tz(
+    conn: &Connection,
+    now_ts: i64,
+    tz_offset_secs: i32,
+) -> Result<Vec<CategorySpendSummary>, CoreError> {
+    let tz = FixedOffset::east_opt(tz_offset_secs)
+        .unwrap_or_else(|| FixedOffset::east_opt(DEFAULT_UZ_TZ_OFFSET_SECS).unwrap());
+    let now_dt = Utc
+        .timestamp_opt(now_ts, 0)
+        .single()
+        .unwrap_or_default()
+        .with_timezone(&tz);
     let current_ym = (now_dt.year(), now_dt.month());
 
     let mut stmt = conn.prepare(
@@ -31,7 +48,8 @@ pub fn get_monthly_spend_by_category(
 
     for row in rows {
         let (cat, amt, ts) = row?;
-        if let Some(dt) = Utc.timestamp_opt(ts, 0).single() {
+        if let Some(dt_utc) = Utc.timestamp_opt(ts, 0).single() {
+            let dt = dt_utc.with_timezone(&tz);
             if (dt.year(), dt.month()) == current_ym {
                 let entry = totals.entry(cat).or_insert((0, 0));
                 entry.0 += amt;

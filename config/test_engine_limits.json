@@ -10,5 +10,9 @@
   "spend_anomaly_min_category_tiyin": 50000000,
   "excess_balance_min_buffer_tiyin": 100000000,
   "excess_balance_suggest_percent": 30,
-  "mock_rail_latency_ms": 50
+  "mock_rail_latency_ms": 50,
+  "mock_rail_failure_every_n": 0,
+  "tz_offset_secs": 18000,
+  "demo_initial_balance_tiyin": 845000000,
+  "speaker_threshold": 0.65
 }

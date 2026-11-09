@@ -200,6 +200,20 @@ pub fn get_total_balance_tiyin(conn: &Connection) -> Result<i64, CoreError> {
     Ok(total)
 }
 
+/// Удаляет карту пользователя по `card_id` (§2.5).
+pub fn delete_user_card(conn: &Connection, card_id: &str) -> Result<(), CoreError> {
+    conn.execute(
+        "UPDATE transactions SET card_id = NULL WHERE card_id = ?1",
+        params![card_id],
+    )?;
+    conn.execute(
+        "DELETE FROM pending_transactions WHERE source_card_id = ?1 AND status != 'EXECUTED'",
+        params![card_id],
+    )?;
+    conn.execute("DELETE FROM cards WHERE id = ?1", params![card_id])?;
+    Ok(())
+}
+
 /// Маскирует любые потенциальные номера банковских карт (13..=19 цифр подряд или через пробелы/дефисы)
 /// до записи текста в БД или лог (п. 6).
 pub fn mask_pan_in_text(raw: &str) -> String {

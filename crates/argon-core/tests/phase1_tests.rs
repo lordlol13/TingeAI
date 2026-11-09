@@ -376,7 +376,7 @@ fn test_bill_due_soon_creates_pending_tx_on_pay_now_and_ttl_expiration() {
         .unwrap();
     assert_eq!(pending_count_at_trigger, 0);
 
-    // Баланс карты НЕ изменился автоматически (RECURRING_AUTO без автоисполнения)
+    // Баланс карты НЕ изменился автоматически (RECURRING_REMINDER без автоисполнения)
     let bal: i64 = storage
         .conn()
         .query_row(
@@ -388,7 +388,7 @@ fn test_bill_due_soon_creates_pending_tx_on_pay_now_and_ttl_expiration() {
     assert_eq!(bal, 500_000_000);
 
     // Пользователь открывает чат через 1 час (3600 с) и нажимает «Оплатить» (PayNow) ->
-    // именно в этот момент создаётся свежая PendingTransaction с origin = RECURRING_AUTO
+    // именно в этот момент создаётся свежая PendingTransaction с origin = RECURRING_REMINDER
     let click_ts = now_ts + 3_600;
     let action_res = handle_chat_card_action(
         storage.conn(),
@@ -403,7 +403,7 @@ fn test_bill_due_soon_creates_pending_tx_on_pay_now_and_ttl_expiration() {
     let ChatActionOutcome::PaymentReady { pending_tx } = action_res else {
         panic!("Expected PaymentReady");
     };
-    assert_eq!(pending_tx.source_origin, "RECURRING_AUTO");
+    assert_eq!(pending_tx.source_origin, "RECURRING_REMINDER");
     assert!(pending_tx.requires_biometric);
     assert_eq!(pending_tx.created_at, click_ts);
     assert_eq!(
@@ -411,7 +411,25 @@ fn test_bill_due_soon_creates_pending_tx_on_pay_now_and_ttl_expiration() {
         click_ts + cfg.limits.pending_tx_ttl_secs
     );
 
-    // Попытка подтвердить RECURRING_AUTO голосом отклоняется (BiometricRequired)
+    // T0.5c (часть 1): повторный PayNow до истечения TTL возвращает тот же pending_tx
+    let action_res_same = handle_chat_card_action(
+        storage.conn(),
+        &cfg.limits,
+        "card_1",
+        &bill_item.id,
+        ChatCardAction::PayNow,
+        click_ts + 30,
+    )
+    .unwrap();
+    let ChatActionOutcome::PaymentReady {
+        pending_tx: same_pending_tx,
+    } = action_res_same
+    else {
+        panic!("Expected PaymentReady on second click before TTL");
+    };
+    assert_eq!(same_pending_tx.id, pending_tx.id);
+
+    // Попытка подтвердить RECURRING_REMINDER голосом отклоняется (BiometricRequired)
     let rail = MockLedgerRail::new(0);
     let voice_attempt = confirm_and_execute_tx(
         storage.conn_mut(),
@@ -433,12 +451,43 @@ fn test_bill_due_soon_creates_pending_tx_on_pay_now_and_ttl_expiration() {
         &rail,
         &pending_tx.id,
         AuthProof::BiometricOrButtonConfirmed {
-            signed_payload_hash: pending_tx.payload_hash,
+            signed_payload_hash: pending_tx.payload_hash.clone(),
             keystore_signature_hex: "ui_confirmed".to_string(),
         },
         expired_ts,
     );
     assert!(matches!(expired_attempt, Err(CoreError::PendingTxExpired)));
+
+    // T0.5c (часть 2): повторный PayNow ПОСЛЕ истечения TTL помечает старый pending как EXPIRED и создаёт новый
+    let reclick_ts = pending_tx.expires_at + 10;
+    let action_res_renewed = handle_chat_card_action(
+        storage.conn(),
+        &cfg.limits,
+        "card_1",
+        &bill_item.id,
+        ChatCardAction::PayNow,
+        reclick_ts,
+    )
+    .unwrap();
+    let ChatActionOutcome::PaymentReady {
+        pending_tx: renewed_pending_tx,
+    } = action_res_renewed
+    else {
+        panic!("Expected PaymentReady on click after expiry");
+    };
+    assert_ne!(renewed_pending_tx.id, pending_tx.id);
+    assert_eq!(renewed_pending_tx.source_origin, "RECURRING_REMINDER");
+    assert_eq!(renewed_pending_tx.created_at, reclick_ts);
+
+    let old_status: String = storage
+        .conn()
+        .query_row(
+            "SELECT status FROM pending_transactions WHERE id = ?1",
+            params![pending_tx.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_status, "EXPIRED");
 }
 
 #[test]
@@ -630,11 +679,244 @@ fn test_figma_multi_card_wallet_switching_and_transactions() {
     assert_eq!(recent_all.len(), 2);
 }
 
+#[test]
+fn test_f0_7_insufficient_funds_keeps_pending_awaiting_confirmation() {
+    let cfg = load_mvp_configs();
+    let key = b"0123456789abcdef0123456789abcdef";
+    let mut storage = EncryptedStorage::open(":memory:", key).unwrap();
+    let now_ts = 1_715_000_000;
+
+    // T0.7: баланс карты 10_000 тийинов (100 сум), перевод 20_000 тийинов (200 сум)
+    let card = add_user_card(
+        storage.conn(),
+        &cfg.bins,
+        "8600 4900 0000 0000",
+        10_000,
+        true,
+        now_ts,
+    )
+    .unwrap();
+    add_contact_with_aliases(
+        storage.conn(),
+        &cfg.bins,
+        "Папа",
+        "8600 1200 0000 0003",
+        "tok_father",
+        &["папе".to_string()],
+        now_ts,
+    )
+    .unwrap();
+
+    let pending = create_transfer_proposal(
+        storage.conn(),
+        &cfg.limits,
+        &card.id,
+        "папе",
+        20_000,
+        "Перевод 200 сум",
+        TxOrigin::Voice,
+        now_ts,
+    )
+    .unwrap();
+
+    let rail = MockLedgerRail::new(0);
+    let res = confirm_and_execute_tx(
+        storage.conn_mut(),
+        &cfg.limits,
+        &rail,
+        &pending.id,
+        AuthProof::VoiceConfirmed {
+            signed_payload_hash: pending.payload_hash.clone(),
+        },
+        now_ts + 5,
+    );
+    assert!(matches!(res, Err(CoreError::InsufficientFunds)));
+
+    let status: String = storage
+        .conn()
+        .query_row(
+            "SELECT status FROM pending_transactions WHERE id = ?1",
+            params![pending.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "AWAITING_CONFIRMATION");
+}
+
+#[test]
+fn test_f0_8_invalid_regex_in_notification_rules_fails_at_init() {
+    let broken_notifications = r#"{
+        "version": 1,
+        "amount_patterns": ["[unclosed_group("],
+        "card_last4_patterns": [],
+        "inflow_keywords": [],
+        "outflow_keywords": [],
+        "category_rules": []
+    }"#;
+    let res = AppConfigs::from_json_strs(
+        include_str!("../../../config/test_card_bins.json"),
+        broken_notifications,
+        include_str!("../../../config/test_engine_limits.json"),
+    );
+    assert!(matches!(res, Err(CoreError::ConfigError { .. })));
+}
+
+#[test]
+fn test_f0_10_schema_migration_user_version_v1() {
+    let key = b"0123456789abcdef0123456789abcdef";
+    let tmp_path = std::env::temp_dir().join(format!(
+        "argon_f0_10_test_{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let path_str = tmp_path.to_str().unwrap().to_string();
+
+    {
+        let core = argon_core::ArgonEngine::new(
+            path_str.clone(),
+            key.to_vec(),
+            include_str!("../../../config/test_card_bins.json").to_string(),
+            include_str!("../../../config/test_notification_rules.json").to_string(),
+            include_str!("../../../config/test_engine_limits.json").to_string(),
+        )
+        .unwrap();
+        let info = core.core_info();
+        assert_eq!(info.schema_version, 1);
+        assert_eq!(info.experimental_enabled, cfg!(feature = "experimental"));
+    }
+
+    // Повторное открытие существующей БД идемпотентно и сохраняет user_version == 1
+    {
+        let storage = EncryptedStorage::open(&path_str, key).unwrap();
+        assert_eq!(storage.user_version().unwrap(), 1);
+    }
+
+    let _ = std::fs::remove_file(tmp_path);
+}
+
+#[test]
+fn test_f0_13_payment_safety_invariants() {
+    let cfg = load_mvp_configs();
+    let key = b"0123456789abcdef0123456789abcdef";
+    let mut storage = EncryptedStorage::open(":memory:", key).unwrap();
+    let now_ts = 1_715_000_000;
+
+    let card = add_user_card(
+        storage.conn(),
+        &cfg.bins,
+        "8600 4900 0000 0000",
+        500_000_000,
+        true,
+        now_ts,
+    )
+    .unwrap();
+    add_contact_with_aliases(
+        storage.conn(),
+        &cfg.bins,
+        "Мама",
+        "8600 1200 0000 0003",
+        "tok_mother",
+        &["маме".to_string()],
+        now_ts,
+    )
+    .unwrap();
+
+    // 1. Подмена amount_tiyin в таблице pending_transactions через SQL после создания -> PayloadHashMismatch
+    let pending_tampered = create_transfer_proposal(
+        storage.conn(),
+        &cfg.limits,
+        &card.id,
+        "маме",
+        10_000_000,
+        "Перевод 100 000 сум",
+        TxOrigin::Text,
+        now_ts,
+    )
+    .unwrap();
+
+    storage
+        .conn()
+        .execute(
+            "UPDATE pending_transactions SET amount_tiyin = 90000000 WHERE id = ?1",
+            params![pending_tampered.id],
+        )
+        .unwrap();
+
+    let rail = MockLedgerRail::new(0);
+    let tamper_res = confirm_and_execute_tx(
+        storage.conn_mut(),
+        &cfg.limits,
+        &rail,
+        &pending_tampered.id,
+        AuthProof::BiometricOrButtonConfirmed {
+            signed_payload_hash: pending_tampered.payload_hash.clone(),
+            keystore_signature_hex: "valid_sig".to_string(),
+        },
+        now_ts + 5,
+    );
+    assert!(matches!(tamper_res, Err(CoreError::PayloadHashMismatch)));
+
+    // 2. Пустой keystore_signature_hex -> AuthProofInvalid
+    let pending_valid = create_transfer_proposal(
+        storage.conn(),
+        &cfg.limits,
+        &card.id,
+        "маме",
+        10_000_000,
+        "Перевод 100 000 сум",
+        TxOrigin::Text,
+        now_ts + 10,
+    )
+    .unwrap();
+
+    let empty_sig_res = confirm_and_execute_tx(
+        storage.conn_mut(),
+        &cfg.limits,
+        &rail,
+        &pending_valid.id,
+        AuthProof::BiometricOrButtonConfirmed {
+            signed_payload_hash: pending_valid.payload_hash.clone(),
+            keystore_signature_hex: "   ".to_string(),
+        },
+        now_ts + 15,
+    );
+    assert!(matches!(empty_sig_res, Err(CoreError::AuthProofInvalid)));
+
+    // 3. Успешное подтверждение и защита от повторного исполнения (PendingTxInvalidStatus)
+    let ok_res = confirm_and_execute_tx(
+        storage.conn_mut(),
+        &cfg.limits,
+        &rail,
+        &pending_valid.id,
+        AuthProof::BiometricOrButtonConfirmed {
+            signed_payload_hash: pending_valid.payload_hash.clone(),
+            keystore_signature_hex: "valid_sig_hex".to_string(),
+        },
+        now_ts + 16,
+    );
+    assert!(ok_res.is_ok());
+
+    let double_exec_res = confirm_and_execute_tx(
+        storage.conn_mut(),
+        &cfg.limits,
+        &rail,
+        &pending_valid.id,
+        AuthProof::BiometricOrButtonConfirmed {
+            signed_payload_hash: pending_valid.payload_hash,
+            keystore_signature_hex: "valid_sig_hex".to_string(),
+        },
+        now_ts + 17,
+    );
+    assert!(matches!(
+        double_exec_res,
+        Err(CoreError::PendingTxInvalidStatus { .. })
+    ));
+}
+
 #[cfg(feature = "experimental")]
 mod experimental_tests {
     use super::*;
     use argon_core::ai_engine::{
-        execute_command_ru, gbnf_ru_intent_grammar, parse_command_tier0_ru,
+        gbnf_ru_intent_grammar, parse_command_tier0_ru, propose_from_command_ru,
         validate_tier1_llm_json_ru,
     };
     use argon_core::bills_vision::{parse_soliq_qr_url, scan_bill_from_qr_or_ocr_ru};
@@ -665,7 +947,7 @@ mod experimental_tests {
 
     #[test]
     fn test_rule_based_parser_on_50_synthetic_phrases() {
-        let raw_bench = include_str!("../../../config/test_ru_commands_benchmark.json");
+        let raw_bench = include_str!("../../../fixtures/TEST_DATA_tier0_regression.json");
         let dataset: SyntheticPhraseDataset =
             serde_json::from_str(raw_bench).expect("Synthetic phrase JSON must parse");
         assert_eq!(dataset.commands.len(), 50);
@@ -795,7 +1077,7 @@ mod experimental_tests {
         let updated_goals = list_savings_goals(storage.conn()).unwrap();
         assert_eq!(updated_goals[0].current_amount_tiyin, 60_000_000);
 
-        let inv_outcome = execute_command_ru(
+        let inv_outcome = propose_from_command_ru(
             storage.conn(),
             &cfg,
             &card.id,

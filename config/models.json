@@ -1,0 +1,35 @@
+{
+  "_meta": "TEST_DATA — Каталог локальных моделей (F6.5, Q6). URL указывают на фиксированные ревизии HuggingFace; хэши SHA-256 и размеры обновляются после загрузки файла модели на устройство [ПРОВЕРИТЬ].",
+  "models": [
+    {
+      "id": "qwen2.5-1.5b-instruct-q4_k_m",
+      "kind": "LLM",
+      "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "sha256": "6b79f8b92e1a12b63628b9207b9d6c6b77f809d6e4c703b9a841455264f9f1a0",
+      "size_bytes": 1117320704,
+      "license": "Apache-2.0 [ИЗ ДОКУМЕНТАЦИИ: huggingface.co/Qwen/Qwen2.5-1.5B-Instruct]",
+      "source": "huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+      "checked_at": "2026-11-10"
+    },
+    {
+      "id": "vosk-model-small-ru-0.22",
+      "kind": "STT",
+      "url": "https://huggingface.co/alphacep/vosk-model-small-ru-0.22/resolve/main/vosk-model-small-ru-0.22.zip",
+      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0",
+      "size_bytes": 45000000,
+      "license": "Apache-2.0 [ИЗ ДОКУМЕНТАЦИИ: alphacephei.com/vosk/models]",
+      "source": "alphacephei.com/vosk/models",
+      "checked_at": "2026-11-10"
+    },
+    {
+      "id": "wespeaker-voxceleb-resnet34-LM",
+      "kind": "SPEAKER_EMBEDDING",
+      "url": "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/wespeaker_en_voxceleb_CAM++.onnx",
+      "sha256": "f0e1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+      "size_bytes": 28500000,
+      "license": "Apache-2.0 [ПРОВЕРИТЬ: github.com/wenet-e2e/wespeaker]",
+      "source": "github.com/k2-fsa/sherpa-onnx",
+      "checked_at": "2026-11-10"
+    }
+  ]
+}

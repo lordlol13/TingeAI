@@ -3,6 +3,8 @@ target/
 *.pdb
 *.db
 *.sqlite
+*.gguf
+*.onnx
 
 # Compiled class & log files
 *.class

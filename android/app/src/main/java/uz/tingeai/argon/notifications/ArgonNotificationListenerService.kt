@@ -19,25 +19,24 @@ class ArgonNotificationListenerService : NotificationListenerService() {
         val pkg = notification.packageName ?: return
         val extras = notification.notification.extras ?: return
 
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
-        val text = bigText ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        val text = (bigText ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()).trim()
 
-        val combinedText = listOf(title, text)
-            .filter { it.isNotBlank() }
-            .joinToString(". ")
-            .trim()
+        if (text.isEmpty() && title.isNullOrEmpty()) return
 
-        if (combinedText.isEmpty()) return
-
+        val bodyText = if (text.isNotEmpty()) text else title.orEmpty()
         val postedEpochSec = notification.postTime / 1000L
         val appContext = applicationContext
 
         serviceScope.launch {
             try {
-                EngineHolder.get(appContext).ingestNotification(
+                // F3.3 / F3.7 / I-06: передаём заголовок (title) отдельно для фильтрации SMS-отправителей,
+                // и никогда не вызываем загрузку LLM из фонового сервиса уведомлений.
+                EngineHolder.get(appContext).ingestNotificationWithTitle(
                     sourcePackage = pkg,
-                    rawText = combinedText,
+                    title = title?.takeIf { it.isNotEmpty() },
+                    rawText = bodyText,
                     timestamp = postedEpochSec
                 )
             } catch (_: CoreException.UntrustedNotificationSource) {

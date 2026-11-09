@@ -1,11 +1,63 @@
+use crate::chat_templates::{format_bill_due_soon_ru, format_spend_anomaly_ru};
 use crate::config::EngineLimitsConfig;
 use crate::error::CoreError;
 use crate::tx_pipeline::create_pending_tx_direct;
 use crate::types::{ChatActionOutcome, ChatCardAction, ChatItem, RecurringBill, TxOrigin};
-use chrono::{Datelike, TimeZone, Utc};
+use chrono::{Datelike, FixedOffset, NaiveDate, TimeZone, Utc};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use uuid::Uuid;
+
+/// Вычисляет timestamp (UTC секунд) следующей даты оплаты по дню месяца (`due_day_of_month` 1..=31).
+/// Если день месяца больше числа дней в месяце (например, 31-е в феврале), берётся последний день месяца (28 или 29) (F5.1).
+pub fn compute_next_due_at(
+    due_day_of_month: i32,
+    now_ts: i64,
+    tz_offset_secs: i32,
+) -> Result<i64, CoreError> {
+    if !(1..=31).contains(&due_day_of_month) {
+        return Err(CoreError::ConfigError {
+            reason: format!("Некорректный день месяца для регулярного платежа: {due_day_of_month}"),
+        });
+    }
+    let tz = FixedOffset::east_opt(tz_offset_secs)
+        .unwrap_or_else(|| FixedOffset::east_opt(18_000).unwrap());
+    let now_local = Utc
+        .timestamp_opt(now_ts, 0)
+        .single()
+        .unwrap_or_default()
+        .with_timezone(&tz);
+
+    let year = now_local.year();
+    let month = now_local.month();
+    let target_day = due_day_of_month as u32;
+
+    let this_month_date = clamped_date(year, month, target_day);
+    let chosen_date = if this_month_date >= now_local.date_naive() {
+        this_month_date
+    } else if month == 12 {
+        clamped_date(year + 1, 1, target_day)
+    } else {
+        clamped_date(year, month + 1, target_day)
+    };
+
+    let local_dt = chosen_date
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_local_timezone(tz)
+        .single()
+        .unwrap();
+    Ok(local_dt.timestamp())
+}
+
+fn clamped_date(year: i32, month: u32, desired_day: u32) -> NaiveDate {
+    for day in (1..=desired_day.min(31)).rev() {
+        if let Some(d) = NaiveDate::from_ymd_opt(year, month, day) {
+            return d;
+        }
+    }
+    NaiveDate::from_ymd_opt(year, month, 1).unwrap()
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn add_recurring_bill(
@@ -17,18 +69,47 @@ pub fn add_recurring_bill(
     due_day_of_month: i32,
     next_due_at: i64,
 ) -> Result<RecurringBill, CoreError> {
+    add_recurring_bill_with_display(
+        conn,
+        title,
+        category,
+        title,
+        recipient_token,
+        expected_amount_tiyin,
+        due_day_of_month,
+        next_due_at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_recurring_bill_with_display(
+    conn: &Connection,
+    title: &str,
+    category: &str,
+    recipient_display: &str,
+    recipient_token: &str,
+    expected_amount_tiyin: i64,
+    due_day_of_month: i32,
+    next_due_at: i64,
+) -> Result<RecurringBill, CoreError> {
     if expected_amount_tiyin <= 0 {
         return Err(CoreError::InvalidAmount);
     }
     let id = Uuid::new_v4().to_string();
+    let display = if recipient_display.trim().is_empty() {
+        title.trim()
+    } else {
+        recipient_display.trim()
+    };
     conn.execute(
         "INSERT INTO recurring_bills (
-            id, title, category, recipient_token, expected_amount_tiyin, due_day_of_month, next_due_at, last_paid_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+            id, title, category, recipient_display, recipient_token, expected_amount_tiyin, due_day_of_month, next_due_at, last_paid_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
         params![
             id,
             title.trim(),
             category.trim(),
+            display,
             recipient_token.trim(),
             expected_amount_tiyin,
             due_day_of_month,
@@ -40,6 +121,7 @@ pub fn add_recurring_bill(
         id,
         title: title.trim().to_string(),
         category: category.trim().to_string(),
+        recipient_display: display.to_string(),
         recipient_token: recipient_token.trim().to_string(),
         expected_amount_tiyin,
         due_day_of_month,
@@ -48,22 +130,33 @@ pub fn add_recurring_bill(
     })
 }
 
+pub fn delete_recurring_bill(conn: &Connection, bill_id: &str) -> Result<(), CoreError> {
+    conn.execute("DELETE FROM recurring_bills WHERE id = ?1", params![bill_id])?;
+    Ok(())
+}
+
 pub fn list_recurring_bills(conn: &Connection) -> Result<Vec<RecurringBill>, CoreError> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, category, recipient_token, expected_amount_tiyin, due_day_of_month, next_due_at, last_paid_at
+        "SELECT id, title, category, recipient_display, recipient_token, expected_amount_tiyin, due_day_of_month, next_due_at, last_paid_at
          FROM recurring_bills
+         WHERE is_active = 1
          ORDER BY next_due_at ASC",
     )?;
     let rows = stmt.query_map([], |r| {
+        let title: String = r.get(1)?;
+        let recipient_display: Option<String> = r.get(3)?;
         Ok(RecurringBill {
             id: r.get(0)?,
-            title: r.get(1)?,
+            title: title.clone(),
             category: r.get(2)?,
-            recipient_token: r.get(3)?,
-            expected_amount_tiyin: r.get(4)?,
-            due_day_of_month: r.get(5)?,
-            next_due_at: r.get(6)?,
-            last_paid_at: r.get(7)?,
+            recipient_display: recipient_display
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(title),
+            recipient_token: r.get(4)?,
+            expected_amount_tiyin: r.get(5)?,
+            due_day_of_month: r.get(6)?,
+            next_due_at: r.get(7)?,
+            last_paid_at: r.get(8)?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -113,8 +206,8 @@ pub fn category_name_ru(category_code: &str) -> &'static str {
 
 /// Проверяет детерминированные триггеры:
 /// 1. Приближение срока оплаты регулярного счёта (`BILL_DUE_SOON`) -> создаёт карточку в чате БЕЗ `PendingTransaction`
-///    (`PendingTransaction` создаётся только при нажатии пользователем кнопки «Оплатить», п. 1, 4b).
-/// 2. Аномалия расходов в категории (`SPEND_ANOMALY`) с проверкой минимума истории и суммы и русским названием категории (п. 9, 4f).
+///    (`PendingTransaction` создаётся только при нажатии пользователем кнопки «Оплатить», F0.5).
+/// 2. Аномалия расходов в категории (`SPEND_ANOMALY`) с проверкой минимума истории и суммы и русским названием категории.
 pub fn evaluate_deterministic_triggers(
     conn: &Connection,
     limits: &EngineLimitsConfig,
@@ -126,32 +219,42 @@ pub fn evaluate_deterministic_triggers(
     // --- 1. Регулярные платежи (BILL_DUE_SOON) ---
     let horizon_ts = now_ts + limits.bill_due_soon_days * 86_400;
     let mut bill_stmt = conn.prepare(
-        "SELECT id, title, recipient_token, expected_amount_tiyin, next_due_at
+        "SELECT id, title, recipient_display, recipient_token, expected_amount_tiyin, next_due_at
          FROM recurring_bills
-         WHERE next_due_at <= ?1 AND next_due_at >= ?2",
+         WHERE is_active = 1 AND next_due_at <= ?1 AND next_due_at >= ?2",
     )?;
 
-    let bills: Vec<(String, String, String, i64, i64)> = bill_stmt
+    let bills: Vec<(String, String, String, String, i64, i64)> = bill_stmt
         .query_map(params![horizon_ts, now_ts - 86_400], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    for (bill_id, title, recipient_token, amount_tiyin, next_due_at) in bills {
+    for (bill_id, title, recipient_display, recipient_token, amount_tiyin, next_due_at) in bills {
         if is_suppressed(conn, "BILL_DUE_SOON", &bill_id)?
             || has_active_chat_item(conn, "BILL_DUE_SOON", &bill_id, now_ts)?
         {
             continue;
         }
 
+        let display = if recipient_display.trim().is_empty() {
+            title.clone()
+        } else {
+            recipient_display
+        };
         let days_left = ((next_due_at - now_ts).max(0) + 86_399) / 86_400;
-        let amount_uzs = amount_tiyin / 100;
-        let body_text = format!(
-            "Через {days_left} дн. истекает срок оплаты «{title}» ({amount_uzs} сум) — оплатить сейчас?"
-        );
+        let body_text = format_bill_due_soon_ru(&title, days_left, amount_tiyin);
         let payload_json = serde_json::json!({
             "bill_id": bill_id,
             "title": title,
+            "recipient_display": display,
             "recipient_token": recipient_token,
             "amount_tiyin": amount_tiyin
         })
@@ -180,7 +283,7 @@ pub fn evaluate_deterministic_triggers(
         });
     }
 
-    // --- 2. Аномалии расходов по категориям (SPEND_ANOMALY) (п. 9, 4f) ---
+    // --- 2. Аномалии расходов по категориям (SPEND_ANOMALY) ---
     let now_dt = Utc.timestamp_opt(now_ts, 0).single().unwrap_or_default();
     let current_ym = (now_dt.year(), now_dt.month());
 
@@ -190,7 +293,6 @@ pub fn evaluate_deterministic_triggers(
          WHERE direction = 'OUTFLOW' AND status = 'COMPLETED'",
     )?;
 
-    // category -> HashMap<(year, month), sum_tiyin>
     let mut cat_monthly: HashMap<String, HashMap<(i32, u32), i64>> = HashMap::new();
     let rows = tx_stmt.query_map([], |r| {
         Ok((
@@ -243,9 +345,7 @@ pub fn evaluate_deterministic_triggers(
             }
 
             let cat_ru = category_name_ru(&cat);
-            let body_text = format!(
-                "В этом месяце ты потратил в категории «{cat_ru}» на {diff_percent}% больше обычного — показать детали?"
-            );
+            let body_text = format_spend_anomaly_ru(cat_ru, current_spend, diff_percent);
             let chat_id = Uuid::new_v4().to_string();
             conn.execute(
                 "INSERT INTO chat_items (
@@ -295,8 +395,8 @@ pub fn handle_chat_card_action(
 
     match action {
         ChatCardAction::PayNow => {
-            let pending_tx = if let Some(pid) = existing_pending_id {
-                conn.query_row(
+            if let Some(pid) = existing_pending_id {
+                let existing = conn.query_row(
                     "SELECT id, source_origin, source_card_id, recipient_contact_id,
                             recipient_display, recipient_token, amount_tiyin, currency,
                             requires_biometric, payload_hash, status, created_at, expires_at
@@ -319,48 +419,70 @@ pub fn handle_chat_card_action(
                             expires_at: r.get(12)?,
                         })
                     },
-                )?
-            } else {
-                let raw_json = payload_json.unwrap_or_else(|| "{}".to_string());
-                let parsed: serde_json::Value =
-                    serde_json::from_str(&raw_json).unwrap_or_default();
-
-                let (recipient_display, recipient_token, amount_tiyin, origin) =
-                    if trigger_kind.as_deref() == Some("BILL_DUE_SOON") {
-                        let title = parsed["title"].as_str().unwrap_or("Регулярный платёж");
-                        let token = parsed["recipient_token"]
-                            .as_str()
-                            .unwrap_or("recurring_token:unknown");
-                        let amt = parsed["amount_tiyin"].as_i64().unwrap_or(0);
-                        (title.to_string(), token.to_string(), amt, TxOrigin::RecurringAuto)
-                    } else {
-                        let merchant = parsed["merchant"].as_str().unwrap_or("Услуга");
-                        let amt = parsed["amount_tiyin"].as_i64().unwrap_or(0);
-                        (
-                            merchant.to_string(),
-                            format!("utility_token:{merchant}"),
-                            amt,
-                            TxOrigin::ChatSuggestion,
-                        )
-                    };
-
-                let tx = create_pending_tx_direct(
-                    conn,
-                    limits,
-                    default_card_id,
-                    None,
-                    &recipient_display,
-                    &recipient_token,
-                    amount_tiyin,
-                    origin,
-                    now_ts,
                 )?;
-                conn.execute(
-                    "UPDATE chat_items SET pending_tx_id = ?1, status = 'ACTED' WHERE id = ?2",
-                    params![tx.id, chat_item_id],
-                )?;
-                tx
-            };
+
+                // Повторный PayNow при живом pending возвращает его; при истёкшем помечает EXPIRED и создаёт новый (F0.5, T0.5c)
+                if existing.status == "AWAITING_CONFIRMATION" && now_ts <= existing.expires_at {
+                    return Ok(ChatActionOutcome::PaymentReady {
+                        pending_tx: existing,
+                    });
+                }
+
+                if existing.status == "AWAITING_CONFIRMATION" && now_ts > existing.expires_at {
+                    conn.execute(
+                        "UPDATE pending_transactions SET status = 'EXPIRED' WHERE id = ?1",
+                        params![existing.id],
+                    )?;
+                }
+            }
+
+            let raw_json = payload_json.unwrap_or_else(|| "{}".to_string());
+            let parsed: serde_json::Value =
+                serde_json::from_str(&raw_json).unwrap_or_default();
+
+            let (recipient_display, recipient_token, amount_tiyin, origin) =
+                if trigger_kind.as_deref() == Some("BILL_DUE_SOON") {
+                    let display = parsed["recipient_display"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| parsed["title"].as_str())
+                        .unwrap_or("Регулярный платёж");
+                    let token = parsed["recipient_token"]
+                        .as_str()
+                        .unwrap_or("recurring_token:unknown");
+                    let amt = parsed["amount_tiyin"].as_i64().unwrap_or(0);
+                    (
+                        display.to_string(),
+                        token.to_string(),
+                        amt,
+                        TxOrigin::RecurringReminder,
+                    )
+                } else {
+                    let merchant = parsed["merchant"].as_str().unwrap_or("Услуга");
+                    let amt = parsed["amount_tiyin"].as_i64().unwrap_or(0);
+                    (
+                        merchant.to_string(),
+                        format!("utility_token:{merchant}"),
+                        amt,
+                        TxOrigin::ChatSuggestion,
+                    )
+                };
+
+            let pending_tx = create_pending_tx_direct(
+                conn,
+                limits,
+                default_card_id,
+                None,
+                &recipient_display,
+                &recipient_token,
+                amount_tiyin,
+                origin,
+                now_ts,
+            )?;
+            conn.execute(
+                "UPDATE chat_items SET pending_tx_id = ?1, status = 'ACTED' WHERE id = ?2",
+                params![pending_tx.id, chat_item_id],
+            )?;
             Ok(ChatActionOutcome::PaymentReady { pending_tx })
         }
         ChatCardAction::RemindLater => {

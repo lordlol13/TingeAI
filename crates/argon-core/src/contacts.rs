@@ -23,7 +23,94 @@ pub fn normalize_ru_alias(input: &str) -> String {
         .join(" ")
 }
 
-/// Добавляет контакт получателя и его русские алиасы («папа», «папе», «отец»).
+/// Детерминированно генерирует русские падежные формы для родственных слов и частых имён (F4.2).
+/// Возвращает уникальные нормализованные формы (не включая исходную `norm`, если она уже передана отдельно).
+pub fn alias_forms_ru(raw_alias: &str) -> Vec<String> {
+    let norm = normalize_ru_alias(raw_alias);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+
+    let mut forms = Vec::new();
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !forms.contains(&s) {
+            forms.push(s);
+        }
+    };
+    push_unique(norm.clone());
+
+    // 1. Словарь частых родственных обращений
+    let kinship_groups: &[&[&str]] = &[
+        &["папа", "папы", "папе", "папу", "папой", "отец", "отца", "отцу", "отцом", "батя", "бате", "батю"],
+        &["мама", "мамы", "маме", "маму", "мамой", "мать", "матери"],
+        &["брат", "брата", "брату", "братом", "братишка", "братишке", "братишку"],
+        &["сестра", "сестры", "сестре", "сестру", "сестрой", "сестренка", "сестренке", "сестренку"],
+        &["жена", "жены", "жене", "жену", "женой", "супруга", "супруге", "супругу"],
+        &["муж", "мужа", "мужу", "мужем", "супруг", "супруга", "супругу"],
+        &["сын", "сына", "сыну", "сыном"],
+        &["дочь", "дочери", "дочка", "дочки", "дочке", "дочку", "дочкой"],
+        &["дедушка", "дедушки", "дедушке", "дедушку", "дедушкой", "дед", "деда", "деду", "дедом"],
+        &["бабушка", "бабушки", "бабушке", "бабушку", "бабушкой"],
+        &["дядя", "дяди", "дяде", "дядю", "дядей"],
+        &["тетя", "тети", "тете", "тетю", "тетей"],
+        &["друг", "друга", "другу", "другом"],
+        &["подруга", "подруги", "подруге", "подругу", "подругой"],
+    ];
+
+    for group in kinship_groups {
+        if group.contains(&norm.as_str()) {
+            for &w in *group {
+                push_unique(w.to_string());
+            }
+            return forms;
+        }
+    }
+
+    // 2. Морфологические правила для однословных русских и узбекских имён
+    if !norm.contains(' ') && norm.chars().all(|c| c.is_alphabetic()) {
+        if let Some(stem) = norm.strip_suffix("ия") {
+            if !stem.is_empty() {
+                for suf in ["ия", "ии", "ию", "ией"] {
+                    push_unique(format!("{stem}{suf}"));
+                }
+            }
+        } else if let Some(stem) = norm.strip_suffix('а') {
+            if !stem.is_empty() {
+                for suf in ["а", "е", "ы", "и", "у", "ой", "ей"] {
+                    push_unique(format!("{stem}{suf}"));
+                }
+            }
+        } else if let Some(stem) = norm.strip_suffix('я') {
+            if !stem.is_empty() {
+                for suf in ["я", "е", "и", "ю", "ей"] {
+                    push_unique(format!("{stem}{suf}"));
+                }
+            }
+        } else if let Some(stem) = norm.strip_suffix('й') {
+            if !stem.is_empty() {
+                for suf in ["й", "я", "ю", "ем"] {
+                    push_unique(format!("{stem}{suf}"));
+                }
+            }
+        } else if let Some(stem) = norm.strip_suffix('ь') {
+            if !stem.is_empty() {
+                for suf in ["ь", "я", "ю", "ем", "и"] {
+                    push_unique(format!("{stem}{suf}"));
+                }
+            }
+        } else {
+            // Согласная на конце («рустам», «тимур», «сардор», «алишер», «азиз», «иван», «максим»)
+            for suf in ["", "а", "у", "ом"] {
+                push_unique(format!("{norm}{suf}"));
+            }
+        }
+    }
+
+    forms
+}
+
+/// Добавляет контакт получателя и его русские алиасы («папа», «папе», «отец»),
+/// автоматически генерируя падежные формы с `is_generated = 1` (F4.2).
 /// Полный номер карты маскируется до записи в БД (п. 6).
 pub fn add_contact_with_aliases(
     conn: &Connection,
@@ -58,11 +145,22 @@ pub fn add_contact_with_aliases(
         let norm = normalize_ru_alias(alias);
         if !norm.is_empty() {
             conn.execute(
-                "INSERT OR IGNORE INTO contact_aliases (contact_id, alias_normalized)
-                 VALUES (?1, ?2)",
+                "INSERT OR IGNORE INTO contact_aliases (contact_id, alias_normalized, is_generated)
+                 VALUES (?1, ?2, 0)",
                 params![contact_id, norm],
             )?;
-            normalized_aliases.push(norm);
+            if !normalized_aliases.contains(&norm) {
+                normalized_aliases.push(norm.clone());
+            }
+            for gen_form in alias_forms_ru(&norm) {
+                if gen_form != norm {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO contact_aliases (contact_id, alias_normalized, is_generated)
+                         VALUES (?1, ?2, 1)",
+                        params![contact_id, gen_form],
+                    )?;
+                }
+            }
         }
     }
 
@@ -74,6 +172,16 @@ pub fn add_contact_with_aliases(
         network: inspection.network,
         aliases_ru: normalized_aliases,
     })
+}
+
+/// Удаляет контакт и каскадно удаляет его алиасы (F4.1).
+pub fn delete_contact(conn: &Connection, contact_id: &str) -> Result<(), CoreError> {
+    conn.execute(
+        "DELETE FROM contact_aliases WHERE contact_id = ?1",
+        params![contact_id],
+    )?;
+    conn.execute("DELETE FROM contacts WHERE id = ?1", params![contact_id])?;
+    Ok(())
 }
 
 /// Возвращает список всех сохранённых контактов с их русскими алиасами.

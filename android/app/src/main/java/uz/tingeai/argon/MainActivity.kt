@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import uz.tingeai.argon.security.ConfirmationSigner
 import uniffi.argon_core.AuthProof
 import uniffi.argon_core.Card
 import uniffi.argon_core.CommandExecutionOutcome
@@ -539,7 +540,7 @@ fun ArgonWalletApp(core: uniffi.argon_core.ArgonCore) {
                             pendingTxId = prop.id,
                             authProof = AuthProof.BiometricOrButtonConfirmed(
                                 signedPayloadHash = prop.payloadHash,
-                                keystoreSignatureHex = "compose_pay_btn"
+                                keystoreSignatureHex = ConfirmationSigner.signPayloadHashHex(prop.payloadHash)
                             ),
                             nowTs = nowTs + 1
                         )
@@ -1226,7 +1227,7 @@ fun FigmaAssistantScreen(
                                         pendingTxId = p.id,
                                         authProof = AuthProof.BiometricOrButtonConfirmed(
                                             signedPayloadHash = p.payloadHash,
-                                            keystoreSignatureHex = "assistant_voice_auth"
+                                            keystoreSignatureHex = ConfirmationSigner.signPayloadHashHex(p.payloadHash)
                                         ),
                                         nowTs = nowTs
                                     )

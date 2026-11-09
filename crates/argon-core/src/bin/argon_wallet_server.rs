@@ -501,7 +501,7 @@ fn handle_client(mut stream: TcpStream, core: &ArgonCore, ui_root: &Path) {
             match parsed {
                 Ok(req) => {
                     let now_ts = now_epoch_secs();
-                    match core.execute_command_ru(
+                    match core.propose_from_command_ru(
                         req.source_card_id,
                         req.command_ru,
                         TxOrigin::Voice,

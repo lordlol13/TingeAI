@@ -1,10 +1,34 @@
 {
   "_meta": "TEST_DATA — Тестовый allowlist пакетов и шаблоны русских уведомлений банков/ЖКУ.",
+  "source": "play.google.com/store/apps/details + локальные фикстуры TEST_DATA [ПРОВЕРИТЬ на реальном устройстве]",
+  "checked_at": "2026-11-10",
   "allowed_source_packages": [
     "uz.uzumbank.mobile",
     "uz.dida.payme",
     "air.com.ssdsoftwaresolutions.clickuz",
-    "com.google.android.apps.messaging"
+    "uz.kapitalbank.android",
+    "uz.tbcbank.mobile",
+    "com.google.android.apps.messaging",
+    "com.samsung.android.messaging",
+    "com.android.mms"
+  ],
+  "sms_app_packages": [
+    "com.google.android.apps.messaging",
+    "com.samsung.android.messaging",
+    "com.android.mms"
+  ],
+  "allowed_sms_senders": [
+    "HUMO",
+    "UZCARD",
+    "UzumBank",
+    "Uzum Bank",
+    "Kapitalbank",
+    "Payme",
+    "Click",
+    "TBC Bank",
+    "9900",
+    "4900",
+    "5800"
   ],
   "expense_patterns": [
     {
@@ -29,8 +53,18 @@
     { "keyword_ru": "такси", "category": "TAXI" },
     { "keyword_ru": "uklon", "category": "TAXI" },
     { "keyword_ru": "корзинка", "category": "GROCERIES" },
+    { "keyword_ru": "havas", "category": "GROCERIES" },
+    { "keyword_ru": "makro", "category": "GROCERIES" },
+    { "keyword_ru": "кофейня", "category": "GROCERIES" },
     { "keyword_ru": "газ", "category": "UTILITIES" },
+    { "keyword_ru": "худудгаз", "category": "UTILITIES" },
     { "keyword_ru": "свет", "category": "UTILITIES" },
-    { "keyword_ru": "аренда", "category": "RENT" }
+    { "keyword_ru": "электр", "category": "UTILITIES" },
+    { "keyword_ru": "интернет", "category": "UTILITIES" },
+    { "keyword_ru": "uztelecom", "category": "UTILITIES" },
+    { "keyword_ru": "вода", "category": "UTILITIES" },
+    { "keyword_ru": "сувсоз", "category": "UTILITIES" },
+    { "keyword_ru": "аренда", "category": "RENT" },
+    { "keyword_ru": "детский сад", "category": "EDUCATION" }
   ]
 }

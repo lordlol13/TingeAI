@@ -114,7 +114,7 @@ pub fn create_pending_tx_direct(
     let expires_at = now_ts + limits.pending_tx_ttl_secs;
 
     // Любая сумма выше лимита ИЛИ любой перевод кроме мелкой голосовой команды
-    // строго требует системной биометрии смартфона / кнопки с подписью (без ECAPA голосовой биометрии).
+    // строго требует системной биометрии смартфона / кнопки с подписью.
     let requires_biometric =
         amount_tiyin > limits.voice_confirm_limit_tiyin || origin != TxOrigin::Voice;
 
@@ -166,6 +166,50 @@ pub fn create_pending_tx_direct(
     })
 }
 
+pub fn get_pending_tx(conn: &Connection, pending_tx_id: &str) -> Result<PendingTransaction, CoreError> {
+    conn.query_row(
+        "SELECT id, source_origin, source_card_id, recipient_contact_id,
+                recipient_display, recipient_token, amount_tiyin, currency,
+                requires_biometric, payload_hash, status, created_at, expires_at
+         FROM pending_transactions WHERE id = ?1",
+        params![pending_tx_id],
+        |r| {
+            Ok(PendingTransaction {
+                id: r.get(0)?,
+                source_origin: r.get(1)?,
+                source_card_id: r.get(2)?,
+                recipient_contact_id: r.get(3)?,
+                recipient_display: r.get(4)?,
+                recipient_token: r.get(5)?,
+                amount_tiyin: r.get(6)?,
+                currency: r.get(7)?,
+                requires_biometric: r.get::<_, i32>(8)? != 0,
+                payload_hash: r.get(9)?,
+                status: r.get(10)?,
+                created_at: r.get(11)?,
+                expires_at: r.get(12)?,
+            })
+        },
+    )
+    .map_err(|_| CoreError::PendingTxNotFound {
+        tx_id: pending_tx_id.to_string(),
+    })
+}
+
+/// Регистрирует публичный ключ подтверждения ECDSA P-256 (DER SPKI или SEC1) в `app_meta` (Q5 / F4.8).
+pub fn register_confirmation_public_key(
+    conn: &Connection,
+    public_key_der: &[u8],
+) -> Result<(), CoreError> {
+    crate::ecdsa_p256::parse_p256_public_key_der(public_key_der)?;
+    let pubkey_hex = hex::encode(public_key_der);
+    conn.execute(
+        "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('confirmation_pubkey_der_hex', ?1)",
+        params![pubkey_hex],
+    )?;
+    Ok(())
+}
+
 pub fn cancel_pending_tx(conn: &Connection, pending_tx_id: &str) -> Result<(), CoreError> {
     let current_status: String = conn
         .query_row(
@@ -188,7 +232,7 @@ pub fn cancel_pending_tx(conn: &Connection, pending_tx_id: &str) -> Result<(), C
     Ok(())
 }
 
-/// Атомарно проверяет и исполняет транзакцию внутри одной IMMEDIATE-транзакции БД (п. 4).
+/// Атомарно проверяет и исполняет транзакцию внутри одной IMMEDIATE-транзакции БД (п. 4, F0.7).
 pub fn confirm_and_execute_tx(
     conn: &mut Connection,
     limits: &EngineLimitsConfig,
@@ -243,7 +287,7 @@ pub fn confirm_and_execute_tx(
         return Err(CoreError::PendingTxExpired);
     }
 
-    // Пересчитываем канонический payload_hash и requires_biometric в Rust, не доверяя UI (п. 4)
+    // Пересчитываем канонический payload_hash и requires_biometric в Rust, не доверяя UI (T0.13)
     let expected_hash = compute_canonical_payload_hash(
         &row.id,
         &row.source_card_id,
@@ -274,13 +318,37 @@ pub fn confirm_and_execute_tx(
             signed_payload_hash,
             keystore_signature_hex,
         } => {
-            if signed_payload_hash != expected_hash || keystore_signature_hex.trim().is_empty() {
+            if signed_payload_hash != expected_hash {
                 return Err(CoreError::PayloadHashMismatch);
+            }
+            let sig_trimmed = keystore_signature_hex.trim();
+            if sig_trimmed.is_empty() {
+                return Err(CoreError::AuthProofInvalid);
+            }
+            // F4.8 (Q5 = «да»): если в app_meta зарегистрирован публичный ключ ECDSA P-256,
+            // проверяем криптографическую подпись над signed_payload_hash
+            let registered_pubkey_hex: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM app_meta WHERE key = 'confirmation_pubkey_der_hex'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(pubkey_hex) = registered_pubkey_hex {
+                let pubkey_der =
+                    hex::decode(pubkey_hex).map_err(|_| CoreError::AuthProofInvalid)?;
+                let sig_bytes =
+                    hex::decode(sig_trimmed).map_err(|_| CoreError::AuthProofInvalid)?;
+                crate::ecdsa_p256::verify_p256_sha256(
+                    &pubkey_der,
+                    signed_payload_hash.as_bytes(),
+                    &sig_bytes,
+                )?;
             }
         }
     }
 
-    // Проверяем баланс карты списания и её last4
+    // Проверяем баланс карты списания и её last4 (F0.7, T0.7)
     let (current_balance, card_last4): (i64, String) = tx.query_row(
         "SELECT balance_tiyin, card_last4 FROM cards WHERE id = ?1",
         params![row.source_card_id],
@@ -288,9 +356,7 @@ pub fn confirm_and_execute_tx(
     )?;
 
     if current_balance < row.amount_tiyin {
-        return Err(CoreError::PaymentRailError {
-            reason: "Недостаточно средств на карте".to_string(),
-        });
+        return Err(CoreError::InsufficientFunds);
     }
 
     // Защита от двойного исполнения: условный UPDATE со сверкой текущего статуса
@@ -320,7 +386,7 @@ pub fn confirm_and_execute_tx(
         params![new_balance, row.source_card_id],
     )?;
 
-    // Если это перевод в цель накопления — атомарно пополняем цель
+    #[cfg(feature = "experimental")]
     let category = if let Some(goal_id) = row.recipient_token.strip_prefix("savings_goal:") {
         tx.execute(
             "UPDATE savings_goals
@@ -330,7 +396,6 @@ pub fn confirm_and_execute_tx(
         )?;
         "SAVINGS"
     } else if let Some(rest) = row.recipient_token.strip_prefix("investment_product:") {
-        // Формат: investment_product:<product_id>:<yield_bps>
         let mut parts = rest.splitn(2, ':');
         let product_id = parts.next().unwrap_or("unknown");
         let yield_bps: i64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -350,7 +415,15 @@ pub fn confirm_and_execute_tx(
         )?;
         "INVESTMENT"
     } else {
-        // Если это оплата регулярного счёта — отмечаем дату последней оплаты
+        tx.execute(
+            "UPDATE recurring_bills SET last_paid_at = ?1 WHERE recipient_token = ?2",
+            params![now_ts, row.recipient_token],
+        )?;
+        "TRANSFER"
+    };
+
+    #[cfg(not(feature = "experimental"))]
+    let category = {
         tx.execute(
             "UPDATE recurring_bills SET last_paid_at = ?1 WHERE recipient_token = ?2",
             params![now_ts, row.recipient_token],

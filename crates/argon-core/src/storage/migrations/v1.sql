@@ -1,5 +1,10 @@
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY,
     pan_masked TEXT NOT NULL,
@@ -20,11 +25,12 @@ CREATE TABLE IF NOT EXISTS contacts (
     created_at INTEGER NOT NULL
 );
 
--- Уникальность в паре (contact_id, alias_normalized) для поддержки неоднозначных алиасов (п. 12)
+-- Уникальность в паре (contact_id, alias_normalized) для поддержки неоднозначных алиасов
 CREATE TABLE IF NOT EXISTS contact_aliases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
     alias_normalized TEXT NOT NULL,
+    is_generated INTEGER NOT NULL DEFAULT 0,
     UNIQUE(contact_id, alias_normalized)
 );
 
@@ -40,6 +46,8 @@ CREATE TABLE IF NOT EXISTS transactions (
     currency TEXT NOT NULL DEFAULT 'UZS',
     category TEXT NOT NULL,
     merchant_or_recipient TEXT NOT NULL,
+    source_channel TEXT NOT NULL DEFAULT 'APP',
+    raw_hash TEXT,
     raw_source_masked TEXT,
     status TEXT NOT NULL,
     occurred_at INTEGER NOT NULL
@@ -48,16 +56,27 @@ CREATE TABLE IF NOT EXISTS transactions (
 CREATE INDEX IF NOT EXISTS idx_transactions_dedup
     ON transactions(amount_tiyin, card_last4, occurred_at);
 
--- Регулярные платежи без автооплаты (п. 1)
+CREATE TABLE IF NOT EXISTS ingest_events (
+    id TEXT PRIMARY KEY,
+    source_channel TEXT NOT NULL,
+    source_package TEXT NOT NULL,
+    raw_hash TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    received_at INTEGER NOT NULL
+);
+
+-- Регулярные платежи без автооплаты
 CREATE TABLE IF NOT EXISTS recurring_bills (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     category TEXT NOT NULL,
+    recipient_display TEXT NOT NULL DEFAULT '',
     recipient_token TEXT NOT NULL,
     expected_amount_tiyin INTEGER NOT NULL,
     due_day_of_month INTEGER NOT NULL,
     next_due_at INTEGER NOT NULL,
-    last_paid_at INTEGER
+    last_paid_at INTEGER,
+    is_active INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS pending_transactions (
@@ -97,36 +116,33 @@ CREATE TABLE IF NOT EXISTS suppressed_triggers (
     PRIMARY KEY (trigger_kind, trigger_scope)
 );
 
--- Цели накопления и умное перераспределение остатков
-CREATE TABLE IF NOT EXISTS savings_goals (
+CREATE TABLE IF NOT EXISTS network_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    host TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS models (
     id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    target_amount_tiyin INTEGER NOT NULL,
-    current_amount_tiyin INTEGER NOT NULL DEFAULT 0,
-    auto_suggest_excess INTEGER NOT NULL DEFAULT 1,
+    kind TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    license TEXT NOT NULL DEFAULT '',
+    registered_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS speaker_profile (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    model_id TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    centroid BLOB NOT NULL,
+    threshold REAL NOT NULL,
+    samples INTEGER NOT NULL,
     created_at INTEGER NOT NULL
 );
 
--- Консервативные инвестиции и вклады (TEST_DATA)
-CREATE TABLE IF NOT EXISTS investment_positions (
-    id TEXT PRIMARY KEY,
-    product_id TEXT NOT NULL,
-    title_ru TEXT NOT NULL,
-    principal_tiyin INTEGER NOT NULL,
-    annual_yield_bps_test INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'ACTIVE',
-    opened_at INTEGER NOT NULL
-);
-
--- Распознанные счета и чеки по фото / Soliq QR
-CREATE TABLE IF NOT EXISTS scanned_bills (
-    id TEXT PRIMARY KEY,
-    source_kind TEXT NOT NULL,
-    merchant TEXT NOT NULL,
-    category TEXT NOT NULL,
-    amount_tiyin INTEGER NOT NULL,
-    fiscal_sign TEXT,
-    raw_text_masked TEXT NOT NULL,
-    pending_tx_id TEXT REFERENCES pending_transactions(id),
-    created_at INTEGER NOT NULL
-);
+INSERT OR IGNORE INTO app_meta (key, value) VALUES ('schema_version', '1');
+PRAGMA user_version = 1;

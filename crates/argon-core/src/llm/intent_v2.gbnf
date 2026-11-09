@@ -1,0 +1,3 @@
+root ::= "{\"intent\":\"" intent "\",\"recipient\":\"" text "\",\"amount_span\":\"" text "\"}"
+intent ::= "TRANSFER" | "PAY_BILL" | "QUERY_SPEND" | "UNKNOWN"
+text ::= [^"\\\n\r]*

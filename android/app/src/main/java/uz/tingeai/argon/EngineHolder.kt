@@ -4,6 +4,7 @@ import android.content.Context
 import uniffi.argon_core.ArgonCore
 import uniffi.argon_core.AuthProof
 import uniffi.argon_core.TxOrigin
+import uz.tingeai.argon.security.ConfirmationSigner
 import uz.tingeai.argon.security.DbKeyManager
 import java.io.File
 
@@ -33,6 +34,7 @@ object EngineHolder {
                     limitsJson = limitsJson
                 )
                 seedFigmaDemoDataIfEmpty(core)
+                ConfirmationSigner.ensureRegisteredWithCore(core)
                 instance = core
                 return core
             } finally {

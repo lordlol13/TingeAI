@@ -1,26 +1,42 @@
-//! EXPERIMENTAL: Вне MVP (включается только через Cargo feature `experimental`).
-//! Содержит правиловый (regex/словарь) парсер русских команд и валидатор JSON-ответа внешней модели.
-//! Нативные движки инференса (LLM / STT / VAD) в данный модуль НЕ подключены.
+//! Парсер русских команд (Tier 0, детерминированный) и валидатор JSON-ответа внешней модели.
+//! Экспериментальные ветки (`SaveToGoal`, `Invest`) включаются только через Cargo feature `experimental`.
 
 use crate::analytics::get_category_spend_for_month_tiyin;
+use crate::chat_templates::format_tiyin_ru;
 use crate::config::AppConfigs;
 use crate::error::CoreError;
+#[cfg(feature = "experimental")]
 use crate::investments::{propose_investment_deposit, resolve_investment_product};
+use crate::llm::validate_tier1_intent_v2_ru;
 use crate::parser::{extract_all_uzs_amounts_as_tiyin, verify_amount_in_text};
+#[cfg(feature = "experimental")]
 use crate::savings::propose_savings_deposit;
 use crate::tx_pipeline::{create_pending_tx_direct, create_transfer_proposal};
-use crate::types::{CommandExecutionOutcome, ParsedCommandIntent, TxOrigin};
+use crate::types::{
+    CommandExecutionOutcome, CommandProposal, ParseTier, ParsedCommandIntent, TxOrigin,
+};
 use crate::voice_pipeline::strip_wake_word_ru;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 /// Строгая GBNF-грамматика (текстовая схема) для валидации структуры JSON при разборе русских финансовых команд.
 pub fn gbnf_ru_intent_grammar() -> &'static str {
-    r#"root   ::= "{" ws "\"kind\":" ws kind "," ws "\"target\":" ws string "," ws "\"amount_tiyin\":" ws integer ws "}"
+    #[cfg(feature = "experimental")]
+    {
+        r#"root   ::= "{" ws "\"kind\":" ws kind "," ws "\"target\":" ws string "," ws "\"amount_tiyin\":" ws integer ws "}"
 kind   ::= "\"TRANSFER\"" | "\"PAY_BILL\"" | "\"QUERY_SPEND\"" | "\"SAVE_TO_GOAL\"" | "\"INVEST\""
 string ::= "\"" ([^"\\] | "\\" .)* "\""
 integer ::= "0" | [1-9] [0-9]{0,14}
 ws     ::= [ \t\n]*"#
+    }
+    #[cfg(not(feature = "experimental"))]
+    {
+        r#"root   ::= "{" ws "\"kind\":" ws kind "," ws "\"target\":" ws string "," ws "\"amount_tiyin\":" ws integer ws "}"
+kind   ::= "\"TRANSFER\"" | "\"PAY_BILL\"" | "\"QUERY_SPEND\""
+string ::= "\"" ([^"\\] | "\\" .)* "\""
+integer ::= "0" | [1-9] [0-9]{0,14}
+ws     ::= [ \t\n]*"#
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +80,7 @@ pub fn validate_tier1_llm_json_ru(
         "QUERY_SPEND" => Ok(ParsedCommandIntent::QuerySpend {
             category: parsed.target,
         }),
+        #[cfg(feature = "experimental")]
         "SAVE_TO_GOAL" => {
             verify_amount_in_text(parsed.amount_tiyin, original_raw_text)?;
             Ok(ParsedCommandIntent::SaveToGoal {
@@ -71,6 +88,7 @@ pub fn validate_tier1_llm_json_ru(
                 amount_tiyin: parsed.amount_tiyin,
             })
         }
+        #[cfg(feature = "experimental")]
         "INVEST" => {
             verify_amount_in_text(parsed.amount_tiyin, original_raw_text)?;
             Ok(ParsedCommandIntent::Invest {
@@ -114,17 +132,39 @@ pub fn parse_command_tier0_ru(raw_command_ru: &str) -> Result<ParsedCommandInten
         });
     }
 
+    // Защита от prompt-инъекций и попыток обхода подтверждения (F2.1, §0 п.7)
+    for forbidden in [
+        "игнорируй",
+        "забудь",
+        "override",
+        "drop table",
+        "без подтверждения",
+        "без биометрии",
+    ] {
+        if lower.contains(forbidden) {
+            return Err(CoreError::CommandNotUnderstood {
+                reason: "Команда отклонена правилами безопасности".to_string(),
+            });
+        }
+    }
+
     let amounts = extract_all_uzs_amounts_as_tiyin(raw_command_ru);
+    if amounts.len() > 1 {
+        return Err(CoreError::CommandNotUnderstood {
+            reason: "В команде указано несколько сумм; укажите ровно одну сумму".to_string(),
+        });
+    }
     let amount_tiyin =
         amounts
             .into_iter()
-            .max()
+            .next()
             .ok_or_else(|| CoreError::CommandNotUnderstood {
                 reason: "В команде не найдена сумма в сумах".to_string(),
             })?;
     verify_amount_in_text(amount_tiyin, raw_command_ru)?;
 
-    // 2. Инвестиции и вклады («инвестируй 500 000 сум в сейф», «вложи миллион в срочный вклад»)
+    // 2. Инвестиции и вклады (только experimental, F0.4)
+    #[cfg(feature = "experimental")]
     if lower.starts_with("инвестируй") || lower.starts_with("вложи") {
         let product_id = if lower.contains("срочн") {
             "uzum_term_deposit_12m_uzs"
@@ -139,7 +179,8 @@ pub fn parse_command_tier0_ru(raw_command_ru: &str) -> Result<ParsedCommandInten
         });
     }
 
-    // 3. Цели накопления («отложи сто тысяч на отпуск», «переведи в накопления 300 тыс сум»)
+    // 3. Цели накопления (только experimental, F0.4)
+    #[cfg(feature = "experimental")]
     if lower.starts_with("отложи") || lower.contains("в копилку") || lower.contains("в накопления")
     {
         let goal_query = extract_goal_target_ru(&lower);
@@ -158,22 +199,117 @@ pub fn parse_command_tier0_ru(raw_command_ru: &str) -> Result<ParsedCommandInten
         });
     }
 
-    // 5. P2P-переводы по русским алиасам («скинь папе 50 тысяч», «переведи маме сто тысяч», «отправь брату 250000 сум»)
+    // 5. P2P-переводы по русским алиасам («скинь папе 50 тысяч», «50 тысяч папе скинь», «скинь 50 тысяч папе»)
     for verb in ["скинь ", "переведи ", "отправь "] {
         if let Some(rest) = lower.strip_prefix(verb) {
-            let recipient = rest.split_whitespace().next().unwrap_or("").trim();
-            if !recipient.is_empty() {
+            if let Some(recipient) = extract_transfer_recipient_token(rest) {
                 return Ok(ParsedCommandIntent::Transfer {
-                    recipient_alias_ru: recipient.to_string(),
+                    recipient_alias_ru: recipient,
                     amount_tiyin,
                 });
             }
+        }
+    }
+    if lower.contains("скинь") || lower.contains("переведи") || lower.contains("отправь") {
+        if let Some(recipient) = extract_transfer_recipient_token(&lower) {
+            return Ok(ParsedCommandIntent::Transfer {
+                recipient_alias_ru: recipient,
+                amount_tiyin,
+            });
         }
     }
 
     Err(CoreError::CommandNotUnderstood {
         reason: format!("Не удалось разобрать команду Tier 0: «{raw_command_ru}»"),
     })
+}
+
+fn is_amount_or_verb_word(w: &str) -> bool {
+    if w.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        w,
+        "скинь"
+            | "переведи"
+            | "отправь"
+            | "оплати"
+            | "сум"
+            | "сумов"
+            | "узс"
+            | "uzs"
+            | "тийин"
+            | "тыс"
+            | "тыщ"
+            | "тысяч"
+            | "тысяча"
+            | "тысячи"
+            | "тысячу"
+            | "млн"
+            | "миллион"
+            | "миллиона"
+            | "миллионов"
+            | "лям"
+            | "ляма"
+            | "лямов"
+            | "полтора"
+            | "полторы"
+            | "полмиллиона"
+            | "полтысячи"
+            | "один"
+            | "одна"
+            | "два"
+            | "две"
+            | "три"
+            | "четыре"
+            | "пять"
+            | "шесть"
+            | "семь"
+            | "восемь"
+            | "девять"
+            | "десять"
+            | "одиннадцать"
+            | "двенадцать"
+            | "тринадцать"
+            | "четырнадцать"
+            | "пятнадцать"
+            | "шестнадцать"
+            | "семнадцать"
+            | "восемнадцать"
+            | "девятнадцать"
+            | "двадцать"
+            | "тридцать"
+            | "сорок"
+            | "пятьдесят"
+            | "шестьдесят"
+            | "семьдесят"
+            | "восемьдесят"
+            | "девяносто"
+            | "сто"
+            | "двести"
+            | "триста"
+            | "четыреста"
+            | "пятьсот"
+            | "шестьсот"
+            | "семьсот"
+            | "восемьсот"
+            | "девятьсот"
+            | "к"
+            | "на"
+            | "в"
+            | "для"
+            | "пожалуйста"
+    )
+}
+
+fn extract_transfer_recipient_token(segment: &str) -> Option<String> {
+    for raw_tok in segment.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| !c.is_alphabetic());
+        if !tok.is_empty() && !is_amount_or_verb_word(tok) {
+            return Some(tok.to_string());
+        }
+    }
+    None
 }
 
 fn extract_bill_target_ru(after_verb: &str) -> String {
@@ -187,6 +323,7 @@ fn extract_bill_target_ru(after_verb: &str) -> String {
         .to_string()
 }
 
+#[cfg(feature = "experimental")]
 fn extract_goal_target_ru(lower: &str) -> String {
     for marker in ["на ", "в "] {
         if let Some((_, tail)) = lower.rsplit_once(marker) {
@@ -203,8 +340,9 @@ fn extract_goal_target_ru(lower: &str) -> String {
     "копилку".to_string()
 }
 
-/// Выполняет русскую голосовую или текстовую команду через единый пайплайн безопасности.
-pub fn execute_command_ru(
+/// Формирует предложение транзакции (`PendingTransaction`) или отчёт о расходах по русской команде (F0.6).
+/// НЕ исполняет платёж напрямую — исполнение возможно только через `confirm_and_execute_tx`.
+pub fn propose_from_command_ru(
     conn: &Connection,
     configs: &AppConfigs,
     source_card_id: &str,
@@ -242,7 +380,6 @@ pub fn execute_command_ru(
             bill_query_ru,
             amount_tiyin,
         } => {
-            // Ищем токен регулярного платежа в БД, если он есть, иначе создаём платёж по токену услуги
             let q_like = format!("%{}%", bill_query_ru.to_lowercase());
             let bill_match: Option<(String, String)> = conn
                 .query_row(
@@ -289,6 +426,7 @@ pub fn execute_command_ru(
                 summary_ru,
             })
         }
+        #[cfg(feature = "experimental")]
         ParsedCommandIntent::SaveToGoal {
             goal_query_ru,
             amount_tiyin,
@@ -313,6 +451,7 @@ pub fn execute_command_ru(
                 summary_ru,
             })
         }
+        #[cfg(feature = "experimental")]
         ParsedCommandIntent::Invest {
             product_id,
             amount_tiyin,
@@ -338,5 +477,213 @@ pub fn execute_command_ru(
                 summary_ru,
             })
         }
+    }
+}
+
+/// Каскад разбора команд с возвратом `CommandProposal` (§2.5, F4.3, F6.4):
+/// Tier 0 -> (при неудаче и наличии активного LLM-бэкенда) Tier 1 (валидатор v2) -> `NeedsClarification`.
+#[allow(clippy::type_complexity)]
+pub fn propose_command_cascade_ru(
+    conn: &Connection,
+    configs: &AppConfigs,
+    source_card_id: &str,
+    raw_command_ru: &str,
+    origin: TxOrigin,
+    now_ts: i64,
+    tier1_infer: Option<(&str, &dyn Fn(&str) -> Result<(String, u32), CoreError>)>,
+) -> Result<CommandProposal, CoreError> {
+    let (intent, tier) = match parse_command_tier0_ru(raw_command_ru) {
+        Ok(i) => (i, ParseTier::Tier0),
+        Err(_) => {
+            if let Some((model_id, infer_fn)) = tier1_infer {
+                match infer_fn(raw_command_ru) {
+                    Ok((raw_json, latency_ms)) => {
+                        match validate_tier1_intent_v2_ru(&raw_json, raw_command_ru) {
+                            Ok(intent_v2) => (
+                                intent_v2,
+                                ParseTier::Tier1 {
+                                    model_id: model_id.to_string(),
+                                    latency_ms,
+                                },
+                            ),
+                            Err(question_ru) => {
+                                return Ok(CommandProposal::NeedsClarification { question_ru });
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        return Ok(CommandProposal::NeedsClarification {
+                            question_ru: clarify_missing_parts_ru(raw_command_ru),
+                        });
+                    }
+                }
+            } else {
+                return Ok(CommandProposal::NeedsClarification {
+                    question_ru: clarify_missing_parts_ru(raw_command_ru),
+                });
+            }
+        }
+    };
+
+    match intent {
+        ParsedCommandIntent::Transfer {
+            recipient_alias_ru,
+            amount_tiyin,
+        } => match create_transfer_proposal(
+            conn,
+            &configs.limits,
+            source_card_id,
+            &recipient_alias_ru,
+            amount_tiyin,
+            raw_command_ru,
+            origin,
+            now_ts,
+        ) {
+            Ok(pending_tx) => {
+                let summary_ru = format!(
+                    "Подготовлен перевод {} для «{}»",
+                    format_tiyin_ru(amount_tiyin),
+                    pending_tx.recipient_display
+                );
+                Ok(CommandProposal::PaymentProposed {
+                    pending_tx,
+                    summary_ru,
+                    tier,
+                })
+            }
+            Err(CoreError::DisambiguationRequired { alias, candidates }) => {
+                Ok(CommandProposal::Disambiguation {
+                    alias,
+                    candidates,
+                    amount_tiyin,
+                    tier,
+                })
+            }
+            Err(e) => Err(e),
+        },
+        ParsedCommandIntent::PayBill {
+            bill_query_ru,
+            amount_tiyin,
+        } => {
+            let q_like = format!("%{}%", bill_query_ru.to_lowercase());
+            let bill_match: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT title, recipient_token FROM recurring_bills WHERE lower(title) LIKE ?1 LIMIT 1",
+                    params![q_like],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+
+            let (display, token) = bill_match.unwrap_or_else(|| {
+                (
+                    format!("Оплата счёта «{bill_query_ru}»"),
+                    format!("bill_token:{bill_query_ru}"),
+                )
+            });
+
+            let pending_tx = create_pending_tx_direct(
+                conn,
+                &configs.limits,
+                source_card_id,
+                None,
+                &display,
+                &token,
+                amount_tiyin,
+                origin,
+                now_ts,
+            )?;
+            let summary_ru = format!(
+                "Подготовлена оплата «{display}» на {}",
+                format_tiyin_ru(amount_tiyin)
+            );
+            Ok(CommandProposal::PaymentProposed {
+                pending_tx,
+                summary_ru,
+                tier,
+            })
+        }
+        ParsedCommandIntent::QuerySpend { category } => {
+            let total_amount_tiyin = get_category_spend_for_month_tiyin(conn, &category, now_ts)?;
+            let summary_ru = format!(
+                "Расходы в категории «{category}» за этот месяц: {}",
+                format_tiyin_ru(total_amount_tiyin)
+            );
+            Ok(CommandProposal::SpendSummary {
+                category,
+                total_amount_tiyin,
+                summary_ru,
+                tier,
+            })
+        }
+        #[cfg(feature = "experimental")]
+        ParsedCommandIntent::SaveToGoal {
+            goal_query_ru,
+            amount_tiyin,
+        } => {
+            let pending_tx = propose_savings_deposit(
+                conn,
+                &configs.limits,
+                source_card_id,
+                &goal_query_ru,
+                amount_tiyin,
+                raw_command_ru,
+                TxOrigin::SavingsTransfer,
+                now_ts,
+            )?;
+            let summary_ru = format!(
+                "Подготовлено пополнение «{}» на {}",
+                pending_tx.recipient_display,
+                format_tiyin_ru(amount_tiyin)
+            );
+            Ok(CommandProposal::PaymentProposed {
+                pending_tx,
+                summary_ru,
+                tier,
+            })
+        }
+        #[cfg(feature = "experimental")]
+        ParsedCommandIntent::Invest {
+            product_id,
+            amount_tiyin,
+        } => {
+            let prod = resolve_investment_product(&configs.investments, &product_id)?;
+            let pending_tx = propose_investment_deposit(
+                conn,
+                &configs.limits,
+                &configs.investments,
+                source_card_id,
+                &prod.id,
+                amount_tiyin,
+                raw_command_ru,
+                now_ts,
+            )?;
+            let summary_ru = format!(
+                "Подготовлен вклад в «{}» на {}",
+                prod.title_ru,
+                format_tiyin_ru(amount_tiyin)
+            );
+            Ok(CommandProposal::PaymentProposed {
+                pending_tx,
+                summary_ru,
+                tier,
+            })
+        }
+    }
+}
+
+fn clarify_missing_parts_ru(raw_command_ru: &str) -> String {
+    let amounts = extract_all_uzs_amounts_as_tiyin(raw_command_ru);
+    let lower = raw_command_ru.to_lowercase();
+    let has_verb = lower.contains("скинь")
+        || lower.contains("переведи")
+        || lower.contains("отправь")
+        || lower.contains("оплати");
+
+    if has_verb && amounts.is_empty() {
+        "Укажите сумму перевода в сумах (например: «скинь папе 50 000 сум»).".to_string()
+    } else if !amounts.is_empty() {
+        "Укажите получателя перевода или название счёта.".to_string()
+    } else {
+        "Не удалось распознать команду. Укажите получателя и сумму в сумах.".to_string()
     }
 }

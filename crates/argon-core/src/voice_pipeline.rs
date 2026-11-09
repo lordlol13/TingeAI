@@ -44,10 +44,6 @@ pub fn evaluate_voice_confirmation_phrase_ru(raw_transcript: &str) -> VoiceConfi
             "нет" | "отмена" | "отмени" | "отменить" | "стоп" | "не" | "нельзя"
         )
     });
-    if has_cancel {
-        return VoiceConfirmationDecision::Cancelled;
-    }
-
     let has_confirm = tokens.iter().any(|&w| {
         matches!(
             w,
@@ -60,6 +56,14 @@ pub fn evaluate_voice_confirmation_phrase_ru(raw_transcript: &str) -> VoiceConfi
                 | "согласен"
         )
     });
+
+    // §6.1: «да» и «нет» вместе -> Unclear
+    if has_cancel && has_confirm {
+        return VoiceConfirmationDecision::Unclear;
+    }
+    if has_cancel {
+        return VoiceConfirmationDecision::Cancelled;
+    }
     if has_confirm {
         return VoiceConfirmationDecision::Confirmed;
     }
