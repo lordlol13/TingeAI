@@ -847,6 +847,16 @@ internal open class UniffiVTableCallbackInterfaceForeignLlm(
 
 
 
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -881,11 +891,15 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_argon_core_fn_method_argoncore_add_user_card(`ptr`: Pointer,`rawPanInput`: RustBuffer.ByValue,`initialBalanceTiyin`: Long,`isDefault`: Byte,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_argon_core_fn_method_argoncore_analyze_message_with_llm_ru(`ptr`: Pointer,`sourceCardId`: RustBuffer.ByValue,`channel`: RustBuffer.ByValue,`senderLabel`: RustBuffer.ByValue,`messageText`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_argon_core_fn_method_argoncore_cancel_pending_tx(`ptr`: Pointer,`pendingTxId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_argon_core_fn_method_argoncore_compute_next_due_at(`ptr`: Pointer,`dueDayOfMonth`: Int,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     fun uniffi_argon_core_fn_method_argoncore_confirm_and_execute_tx(`ptr`: Pointer,`pendingTxId`: RustBuffer.ByValue,`authProof`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_argon_core_fn_method_argoncore_confirm_schedule_bill_proposal(`ptr`: Pointer,`title`: RustBuffer.ByValue,`category`: RustBuffer.ByValue,`recipientDisplay`: RustBuffer.ByValue,`recipientToken`: RustBuffer.ByValue,`expectedAmountTiyin`: Long,`dueDayOfMonth`: Int,`nextDueAt`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_argon_core_fn_method_argoncore_core_info(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -912,6 +926,8 @@ internal interface UniffiLib : Library {
     fun uniffi_argon_core_fn_method_argoncore_get_active_chat_feed(`ptr`: Pointer,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_argon_core_fn_method_argoncore_get_gbnf_ru_intent_grammar(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_argon_core_fn_method_argoncore_get_gbnf_tool_call_grammar(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_argon_core_fn_method_argoncore_get_monthly_spend_by_category(`ptr`: Pointer,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -947,6 +963,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_argon_core_fn_method_argoncore_llm_load(`ptr`: Pointer,`modelPath`: RustBuffer.ByValue,`params`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_argon_core_fn_method_argoncore_llm_stats(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_argon_core_fn_method_argoncore_llm_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_argon_core_fn_method_argoncore_llm_unload(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -956,6 +974,8 @@ internal interface UniffiLib : Library {
     fun uniffi_argon_core_fn_method_argoncore_parse_command_tier0_ru(`ptr`: Pointer,`rawCommandRu`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_argon_core_fn_method_argoncore_propose_command_ru(`ptr`: Pointer,`sourceCardId`: RustBuffer.ByValue,`rawCommandRu`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_argon_core_fn_method_argoncore_propose_command_with_llm_ru(`ptr`: Pointer,`sourceCardId`: RustBuffer.ByValue,`rawCommandRu`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_argon_core_fn_method_argoncore_propose_from_command_ru(`ptr`: Pointer,`sourceCardId`: RustBuffer.ByValue,`rawCommandRu`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1105,11 +1125,15 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_argon_core_checksum_method_argoncore_add_user_card(
     ): Short
+    fun uniffi_argon_core_checksum_method_argoncore_analyze_message_with_llm_ru(
+    ): Short
     fun uniffi_argon_core_checksum_method_argoncore_cancel_pending_tx(
     ): Short
     fun uniffi_argon_core_checksum_method_argoncore_compute_next_due_at(
     ): Short
     fun uniffi_argon_core_checksum_method_argoncore_confirm_and_execute_tx(
+    ): Short
+    fun uniffi_argon_core_checksum_method_argoncore_confirm_schedule_bill_proposal(
     ): Short
     fun uniffi_argon_core_checksum_method_argoncore_core_info(
     ): Short
@@ -1136,6 +1160,8 @@ internal interface UniffiLib : Library {
     fun uniffi_argon_core_checksum_method_argoncore_get_active_chat_feed(
     ): Short
     fun uniffi_argon_core_checksum_method_argoncore_get_gbnf_ru_intent_grammar(
+    ): Short
+    fun uniffi_argon_core_checksum_method_argoncore_get_gbnf_tool_call_grammar(
     ): Short
     fun uniffi_argon_core_checksum_method_argoncore_get_monthly_spend_by_category(
     ): Short
@@ -1171,6 +1197,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_argon_core_checksum_method_argoncore_llm_load(
     ): Short
+    fun uniffi_argon_core_checksum_method_argoncore_llm_stats(
+    ): Short
     fun uniffi_argon_core_checksum_method_argoncore_llm_status(
     ): Short
     fun uniffi_argon_core_checksum_method_argoncore_llm_unload(
@@ -1180,6 +1208,8 @@ internal interface UniffiLib : Library {
     fun uniffi_argon_core_checksum_method_argoncore_parse_command_tier0_ru(
     ): Short
     fun uniffi_argon_core_checksum_method_argoncore_propose_command_ru(
+    ): Short
+    fun uniffi_argon_core_checksum_method_argoncore_propose_command_with_llm_ru(
     ): Short
     fun uniffi_argon_core_checksum_method_argoncore_propose_from_command_ru(
     ): Short
@@ -1240,6 +1270,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_argon_core_checksum_method_argoncore_add_user_card() != 11489.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_argon_core_checksum_method_argoncore_analyze_message_with_llm_ru() != 31396.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_argon_core_checksum_method_argoncore_cancel_pending_tx() != 30959.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1247,6 +1280,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_argon_core_checksum_method_argoncore_confirm_and_execute_tx() != 39162.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_argon_core_checksum_method_argoncore_confirm_schedule_bill_proposal() != 21095.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_argon_core_checksum_method_argoncore_core_info() != 62305.toShort()) {
@@ -1286,6 +1322,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_argon_core_checksum_method_argoncore_get_gbnf_ru_intent_grammar() != 37987.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_argon_core_checksum_method_argoncore_get_gbnf_tool_call_grammar() != 5906.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_argon_core_checksum_method_argoncore_get_monthly_spend_by_category() != 26696.toShort()) {
@@ -1339,6 +1378,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_argon_core_checksum_method_argoncore_llm_load() != 64889.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_argon_core_checksum_method_argoncore_llm_stats() != 64028.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_argon_core_checksum_method_argoncore_llm_status() != 39335.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1352,6 +1394,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_argon_core_checksum_method_argoncore_propose_command_ru() != 43625.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_argon_core_checksum_method_argoncore_propose_command_with_llm_ru() != 47737.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_argon_core_checksum_method_argoncore_propose_from_command_ru() != 59713.toShort()) {
@@ -1489,6 +1534,29 @@ public object FfiConverterInt: FfiConverter<Int, Int> {
 
     override fun write(value: Int, buf: ByteBuffer) {
         buf.putInt(value)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterULong: FfiConverter<ULong, Long> {
+    override fun lift(value: Long): ULong {
+        return value.toULong()
+    }
+
+    override fun read(buf: ByteBuffer): ULong {
+        return lift(buf.getLong())
+    }
+
+    override fun lower(value: ULong): Long {
+        return value.toLong()
+    }
+
+    override fun allocationSize(value: ULong) = 8UL
+
+    override fun write(value: ULong, buf: ByteBuffer) {
+        buf.putLong(value.toLong())
     }
 }
 
@@ -1812,11 +1880,22 @@ public interface ArgonCoreInterface {
     
     fun `addUserCard`(`rawPanInput`: kotlin.String, `initialBalanceTiyin`: kotlin.Long, `isDefault`: kotlin.Boolean, `nowTs`: kotlin.Long): Card
     
+    /**
+     * Анализ входящего/расшаренного сообщения (SMS, Telegram, WhatsApp — только как источник данных)
+     * через Qwen3-1.7B с маскированием номеров карт/балансов и обязательным ручным подтверждением (`TxOrigin::Notification`).
+     */
+    fun `analyzeMessageWithLlmRu`(`sourceCardId`: kotlin.String, `channel`: kotlin.String, `senderLabel`: kotlin.String, `messageText`: kotlin.String, `nowTs`: kotlin.Long): CommandProposal
+    
     fun `cancelPendingTx`(`pendingTxId`: kotlin.String)
     
     fun `computeNextDueAt`(`dueDayOfMonth`: kotlin.Int, `nowTs`: kotlin.Long): kotlin.Long
     
     fun `confirmAndExecuteTx`(`pendingTxId`: kotlin.String, `authProof`: AuthProof, `nowTs`: kotlin.Long): TransactionReceipt
+    
+    /**
+     * Сохраняет регулярный платёж ТОЛЬКО после явного нажатия кнопки подтверждения пользователем.
+     */
+    fun `confirmScheduleBillProposal`(`title`: kotlin.String, `category`: kotlin.String, `recipientDisplay`: kotlin.String, `recipientToken`: kotlin.String, `expectedAmountTiyin`: kotlin.Long, `dueDayOfMonth`: kotlin.Int, `nextDueAt`: kotlin.Long): RecurringBill
     
     fun `coreInfo`(): CoreInfo
     
@@ -1846,6 +1925,8 @@ public interface ArgonCoreInterface {
     fun `getActiveChatFeed`(`nowTs`: kotlin.Long): List<ChatItem>
     
     fun `getGbnfRuIntentGrammar`(): kotlin.String
+    
+    fun `getGbnfToolCallGrammar`(): kotlin.String
     
     fun `getMonthlySpendByCategory`(`nowTs`: kotlin.Long): List<CategorySpendSummary>
     
@@ -1881,6 +1962,8 @@ public interface ArgonCoreInterface {
     
     fun `llmLoad`(`modelPath`: kotlin.String, `params`: LlmParams): LlmInfo
     
+    fun `llmStats`(): LlmRuntimeStats?
+    
     fun `llmStatus`(): LlmStatus
     
     fun `llmUnload`()
@@ -1894,6 +1977,11 @@ public interface ArgonCoreInterface {
      * Инференс LLM выполняется под отдельным мьютексом `llm_state`, не блокируя `storage`.
      */
     fun `proposeCommandRu`(`sourceCardId`: kotlin.String, `rawCommandRu`: kotlin.String, `origin`: TxOrigin, `nowTs`: kotlin.Long): CommandProposal
+    
+    /**
+     * Прямой разбор команды через загруженную локальную LLM Qwen3-1.7B (без короткого пути Tier 0).
+     */
+    fun `proposeCommandWithLlmRu`(`sourceCardId`: kotlin.String, `rawCommandRu`: kotlin.String, `origin`: TxOrigin, `nowTs`: kotlin.Long): CommandProposal
     
     fun `proposeFromCommandRu`(`sourceCardId`: kotlin.String, `rawCommandRu`: kotlin.String, `origin`: TxOrigin, `nowTs`: kotlin.Long): CommandExecutionOutcome
     
@@ -2068,6 +2156,23 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
 
     
+    /**
+     * Анализ входящего/расшаренного сообщения (SMS, Telegram, WhatsApp — только как источник данных)
+     * через Qwen3-1.7B с маскированием номеров карт/балансов и обязательным ручным подтверждением (`TxOrigin::Notification`).
+     */
+    @Throws(CoreException::class)override fun `analyzeMessageWithLlmRu`(`sourceCardId`: kotlin.String, `channel`: kotlin.String, `senderLabel`: kotlin.String, `messageText`: kotlin.String, `nowTs`: kotlin.Long): CommandProposal {
+            return FfiConverterTypeCommandProposal.lift(
+    callWithPointer {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_analyze_message_with_llm_ru(
+        it, FfiConverterString.lower(`sourceCardId`),FfiConverterString.lower(`channel`),FfiConverterString.lower(`senderLabel`),FfiConverterString.lower(`messageText`),FfiConverterLong.lower(`nowTs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(CoreException::class)override fun `cancelPendingTx`(`pendingTxId`: kotlin.String)
         = 
     callWithPointer {
@@ -2099,6 +2204,22 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     uniffiRustCallWithError(CoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_confirm_and_execute_tx(
         it, FfiConverterString.lower(`pendingTxId`),FfiConverterTypeAuthProof.lower(`authProof`),FfiConverterLong.lower(`nowTs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Сохраняет регулярный платёж ТОЛЬКО после явного нажатия кнопки подтверждения пользователем.
+     */
+    @Throws(CoreException::class)override fun `confirmScheduleBillProposal`(`title`: kotlin.String, `category`: kotlin.String, `recipientDisplay`: kotlin.String, `recipientToken`: kotlin.String, `expectedAmountTiyin`: kotlin.Long, `dueDayOfMonth`: kotlin.Int, `nextDueAt`: kotlin.Long): RecurringBill {
+            return FfiConverterTypeRecurringBill.lift(
+    callWithPointer {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_confirm_schedule_bill_proposal(
+        it, FfiConverterString.lower(`title`),FfiConverterString.lower(`category`),FfiConverterString.lower(`recipientDisplay`),FfiConverterString.lower(`recipientToken`),FfiConverterLong.lower(`expectedAmountTiyin`),FfiConverterInt.lower(`dueDayOfMonth`),FfiConverterLong.lower(`nextDueAt`),_status)
 }
     }
     )
@@ -2262,6 +2383,18 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_get_gbnf_ru_intent_grammar(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `getGbnfToolCallGrammar`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_get_gbnf_tool_call_grammar(
         it, _status)
 }
     }
@@ -2487,6 +2620,18 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     }
     
 
+    override fun `llmStats`(): LlmRuntimeStats? {
+            return FfiConverterOptionalTypeLlmRuntimeStats.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_llm_stats(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
     override fun `llmStatus`(): LlmStatus {
             return FfiConverterTypeLlmStatus.lift(
     callWithPointer {
@@ -2545,6 +2690,22 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     callWithPointer {
     uniffiRustCallWithError(CoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_propose_command_ru(
+        it, FfiConverterString.lower(`sourceCardId`),FfiConverterString.lower(`rawCommandRu`),FfiConverterTypeTxOrigin.lower(`origin`),FfiConverterLong.lower(`nowTs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Прямой разбор команды через загруженную локальную LLM Qwen3-1.7B (без короткого пути Tier 0).
+     */
+    @Throws(CoreException::class)override fun `proposeCommandWithLlmRu`(`sourceCardId`: kotlin.String, `rawCommandRu`: kotlin.String, `origin`: TxOrigin, `nowTs`: kotlin.Long): CommandProposal {
+            return FfiConverterTypeCommandProposal.lift(
+    callWithPointer {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_propose_command_with_llm_ru(
         it, FfiConverterString.lower(`sourceCardId`),FfiConverterString.lower(`rawCommandRu`),FfiConverterTypeTxOrigin.lower(`origin`),FfiConverterLong.lower(`nowTs`),_status)
 }
     }
@@ -3149,6 +3310,66 @@ public object FfiConverterTypeLlmParams: FfiConverterRustBuffer<LlmParams> {
             FfiConverterUInt.write(value.`nThreads`, buf)
             FfiConverterUInt.write(value.`maxTokens`, buf)
             FfiConverterFloat.write(value.`temperature`, buf)
+    }
+}
+
+
+
+data class LlmRuntimeStats (
+    var `modelId`: kotlin.String, 
+    var `modelSizeBytes`: kotlin.ULong, 
+    var `nCtx`: kotlin.UInt, 
+    var `kvCacheType`: kotlin.String, 
+    var `prefixTokensCached`: kotlin.UInt, 
+    var `lastPromptMs`: kotlin.UInt, 
+    var `lastGenMs`: kotlin.UInt, 
+    var `lastTotalMs`: kotlin.UInt, 
+    var `lastRssBytes`: kotlin.ULong
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeLlmRuntimeStats: FfiConverterRustBuffer<LlmRuntimeStats> {
+    override fun read(buf: ByteBuffer): LlmRuntimeStats {
+        return LlmRuntimeStats(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: LlmRuntimeStats) = (
+            FfiConverterString.allocationSize(value.`modelId`) +
+            FfiConverterULong.allocationSize(value.`modelSizeBytes`) +
+            FfiConverterUInt.allocationSize(value.`nCtx`) +
+            FfiConverterString.allocationSize(value.`kvCacheType`) +
+            FfiConverterUInt.allocationSize(value.`prefixTokensCached`) +
+            FfiConverterUInt.allocationSize(value.`lastPromptMs`) +
+            FfiConverterUInt.allocationSize(value.`lastGenMs`) +
+            FfiConverterUInt.allocationSize(value.`lastTotalMs`) +
+            FfiConverterULong.allocationSize(value.`lastRssBytes`)
+    )
+
+    override fun write(value: LlmRuntimeStats, buf: ByteBuffer) {
+            FfiConverterString.write(value.`modelId`, buf)
+            FfiConverterULong.write(value.`modelSizeBytes`, buf)
+            FfiConverterUInt.write(value.`nCtx`, buf)
+            FfiConverterString.write(value.`kvCacheType`, buf)
+            FfiConverterUInt.write(value.`prefixTokensCached`, buf)
+            FfiConverterUInt.write(value.`lastPromptMs`, buf)
+            FfiConverterUInt.write(value.`lastGenMs`, buf)
+            FfiConverterUInt.write(value.`lastTotalMs`, buf)
+            FfiConverterULong.write(value.`lastRssBytes`, buf)
     }
 }
 
@@ -3905,6 +4126,18 @@ sealed class CommandProposal {
         companion object
     }
     
+    data class BillScheduleProposed(
+        val `title`: kotlin.String, 
+        val `category`: kotlin.String, 
+        val `recipientDisplay`: kotlin.String, 
+        val `recipientToken`: kotlin.String, 
+        val `amountTiyin`: kotlin.Long, 
+        val `dueDayOfMonth`: kotlin.Int, 
+        val `summaryRu`: kotlin.String, 
+        val `tier`: ParseTier) : CommandProposal() {
+        companion object
+    }
+    
     data class NeedsClarification(
         val `questionRu`: kotlin.String) : CommandProposal() {
         companion object
@@ -3938,7 +4171,17 @@ public object FfiConverterTypeCommandProposal : FfiConverterRustBuffer<CommandPr
                 FfiConverterLong.read(buf),
                 FfiConverterTypeParseTier.read(buf),
                 )
-            4 -> CommandProposal.NeedsClarification(
+            4 -> CommandProposal.BillScheduleProposed(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterLong.read(buf),
+                FfiConverterInt.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterTypeParseTier.read(buf),
+                )
+            5 -> CommandProposal.NeedsClarification(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -3972,6 +4215,20 @@ public object FfiConverterTypeCommandProposal : FfiConverterRustBuffer<CommandPr
                 + FfiConverterString.allocationSize(value.`alias`)
                 + FfiConverterSequenceTypeContactCandidate.allocationSize(value.`candidates`)
                 + FfiConverterLong.allocationSize(value.`amountTiyin`)
+                + FfiConverterTypeParseTier.allocationSize(value.`tier`)
+            )
+        }
+        is CommandProposal.BillScheduleProposed -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`title`)
+                + FfiConverterString.allocationSize(value.`category`)
+                + FfiConverterString.allocationSize(value.`recipientDisplay`)
+                + FfiConverterString.allocationSize(value.`recipientToken`)
+                + FfiConverterLong.allocationSize(value.`amountTiyin`)
+                + FfiConverterInt.allocationSize(value.`dueDayOfMonth`)
+                + FfiConverterString.allocationSize(value.`summaryRu`)
                 + FfiConverterTypeParseTier.allocationSize(value.`tier`)
             )
         }
@@ -4009,8 +4266,20 @@ public object FfiConverterTypeCommandProposal : FfiConverterRustBuffer<CommandPr
                 FfiConverterTypeParseTier.write(value.`tier`, buf)
                 Unit
             }
-            is CommandProposal.NeedsClarification -> {
+            is CommandProposal.BillScheduleProposed -> {
                 buf.putInt(4)
+                FfiConverterString.write(value.`title`, buf)
+                FfiConverterString.write(value.`category`, buf)
+                FfiConverterString.write(value.`recipientDisplay`, buf)
+                FfiConverterString.write(value.`recipientToken`, buf)
+                FfiConverterLong.write(value.`amountTiyin`, buf)
+                FfiConverterInt.write(value.`dueDayOfMonth`, buf)
+                FfiConverterString.write(value.`summaryRu`, buf)
+                FfiConverterTypeParseTier.write(value.`tier`, buf)
+                Unit
+            }
+            is CommandProposal.NeedsClarification -> {
+                buf.putInt(5)
                 FfiConverterString.write(value.`questionRu`, buf)
                 Unit
             }
@@ -4765,6 +5034,14 @@ sealed class ParsedCommandIntent {
         companion object
     }
     
+    data class ScheduleBill(
+        val `title`: kotlin.String, 
+        val `category`: kotlin.String, 
+        val `amountTiyin`: kotlin.Long, 
+        val `dueDayOfMonth`: kotlin.Int) : ParsedCommandIntent() {
+        companion object
+    }
+    
     data class QuerySpend(
         val `category`: kotlin.String) : ParsedCommandIntent() {
         companion object
@@ -4789,7 +5066,13 @@ public object FfiConverterTypeParsedCommandIntent : FfiConverterRustBuffer<Parse
                 FfiConverterString.read(buf),
                 FfiConverterLong.read(buf),
                 )
-            3 -> ParsedCommandIntent.QuerySpend(
+            3 -> ParsedCommandIntent.ScheduleBill(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterLong.read(buf),
+                FfiConverterInt.read(buf),
+                )
+            4 -> ParsedCommandIntent.QuerySpend(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -4811,6 +5094,16 @@ public object FfiConverterTypeParsedCommandIntent : FfiConverterRustBuffer<Parse
                 4UL
                 + FfiConverterString.allocationSize(value.`billQueryRu`)
                 + FfiConverterLong.allocationSize(value.`amountTiyin`)
+            )
+        }
+        is ParsedCommandIntent.ScheduleBill -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`title`)
+                + FfiConverterString.allocationSize(value.`category`)
+                + FfiConverterLong.allocationSize(value.`amountTiyin`)
+                + FfiConverterInt.allocationSize(value.`dueDayOfMonth`)
             )
         }
         is ParsedCommandIntent.QuerySpend -> {
@@ -4836,8 +5129,16 @@ public object FfiConverterTypeParsedCommandIntent : FfiConverterRustBuffer<Parse
                 FfiConverterLong.write(value.`amountTiyin`, buf)
                 Unit
             }
-            is ParsedCommandIntent.QuerySpend -> {
+            is ParsedCommandIntent.ScheduleBill -> {
                 buf.putInt(3)
+                FfiConverterString.write(value.`title`, buf)
+                FfiConverterString.write(value.`category`, buf)
+                FfiConverterLong.write(value.`amountTiyin`, buf)
+                FfiConverterInt.write(value.`dueDayOfMonth`, buf)
+                Unit
+            }
+            is ParsedCommandIntent.QuerySpend -> {
+                buf.putInt(4)
                 FfiConverterString.write(value.`category`, buf)
                 Unit
             }
@@ -5162,6 +5463,38 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
         } else {
             buf.put(1)
             FfiConverterString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeLlmRuntimeStats: FfiConverterRustBuffer<LlmRuntimeStats?> {
+    override fun read(buf: ByteBuffer): LlmRuntimeStats? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeLlmRuntimeStats.read(buf)
+    }
+
+    override fun allocationSize(value: LlmRuntimeStats?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeLlmRuntimeStats.allocationSize(value)
+        }
+    }
+
+    override fun write(value: LlmRuntimeStats?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeLlmRuntimeStats.write(value, buf)
         }
     }
 }

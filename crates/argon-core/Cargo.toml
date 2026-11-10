@@ -8,7 +8,8 @@ crate-type = ["cdylib", "lib"]
 name = "argon_core"
 
 [features]
-default = []
+default = ["llm"]
+llm = ["dep:llama-cpp-2"]
 experimental = []
 
 [dependencies]
@@ -23,3 +24,7 @@ uuid = { version = "1.11", features = ["v4"] }
 thiserror = "2.0"
 zeroize = "1.8"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+llama-cpp-2 = { version = "0.1.161", default-features = false, optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["android-static-stdcxx"], optional = true }

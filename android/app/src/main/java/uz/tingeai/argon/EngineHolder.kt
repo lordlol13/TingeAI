@@ -43,6 +43,16 @@ object EngineHolder {
         }
     }
 
+    fun currentOrNull(): ArgonCore? = instance
+
+    fun unloadLlmIfLoaded() {
+        try {
+            instance?.llmUnload()
+        } catch (_: Exception) {
+            // Безопасно игнорируем при выгрузке памяти
+        }
+    }
+
     private fun readAssetText(context: Context, assetPath: String): String {
         return context.assets.open(assetPath).bufferedReader(Charsets.UTF_8).use { it.readText() }
     }

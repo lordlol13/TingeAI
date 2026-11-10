@@ -328,6 +328,12 @@ pub enum ParsedCommandIntent {
         bill_query_ru: String,
         amount_tiyin: i64,
     },
+    ScheduleBill {
+        title: String,
+        category: String,
+        amount_tiyin: i64,
+        due_day_of_month: i32,
+    },
     QuerySpend {
         category: String,
     },
@@ -343,6 +349,12 @@ pub enum ParsedCommandIntent {
     PayBill {
         bill_query_ru: String,
         amount_tiyin: i64,
+    },
+    ScheduleBill {
+        title: String,
+        category: String,
+        amount_tiyin: i64,
+        due_day_of_month: i32,
     },
     QuerySpend {
         category: String,
@@ -404,6 +416,16 @@ pub enum CommandProposal {
         amount_tiyin: i64,
         tier: ParseTier,
     },
+    BillScheduleProposed {
+        title: String,
+        category: String,
+        recipient_display: String,
+        recipient_token: String,
+        amount_tiyin: i64,
+        due_day_of_month: i32,
+        summary_ru: String,
+        tier: ParseTier,
+    },
     NeedsClarification {
         question_ru: String,
     },
@@ -445,6 +467,19 @@ pub struct LlmInfo {
     pub model_id: String,
     pub prompt_version: String,
     pub n_ctx: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct LlmRuntimeStats {
+    pub model_id: String,
+    pub model_size_bytes: u64,
+    pub n_ctx: u32,
+    pub kv_cache_type: String,
+    pub prefix_tokens_cached: u32,
+    pub last_prompt_ms: u32,
+    pub last_gen_ms: u32,
+    pub last_total_ms: u32,
+    pub last_rss_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]

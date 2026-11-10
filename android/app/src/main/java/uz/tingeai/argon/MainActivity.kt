@@ -1,10 +1,12 @@
 package uz.tingeai.argon
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -12,6 +14,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,11 +29,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -41,6 +49,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,14 +66,27 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import uz.tingeai.argon.security.ConfirmationSigner
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.argon_core.AuthProof
 import uniffi.argon_core.Card
-import uniffi.argon_core.CommandExecutionOutcome
+import uniffi.argon_core.CommandProposal
 import uniffi.argon_core.ContactRecord
+import uniffi.argon_core.LlmRuntimeStats
+import uniffi.argon_core.LlmStatus
+import uniffi.argon_core.ParseTier
+import uniffi.argon_core.PendingTransaction
 import uniffi.argon_core.TransactionRecord
 import uniffi.argon_core.TxOrigin
+import uz.tingeai.argon.llm.LocalModelManager
+import uz.tingeai.argon.llm.ModelDownloadState
+import uz.tingeai.argon.notifications.ShareReceiverActivity
+import uz.tingeai.argon.security.ConfirmationSigner
 import uz.tingeai.argon.ui.components.CardStackCarousel
 import uz.tingeai.argon.ui.theme.CardThemeKind
 import uz.tingeai.argon.util.Money
@@ -76,26 +98,84 @@ enum class ActiveScreen {
     ASSISTANT
 }
 
-class MainActivity : ComponentActivity() {
+enum class AssistantInputSource(val labelRu: String, val channelTag: String, val defaultSender: String) {
+    COMMAND("Голос / Команда", "VOICE", ""),
+    SMS("SMS", "SMS", "Hududgaz"),
+    TELEGRAM("Telegram", "Telegram", "Мама"),
+    WHATSAPP("WhatsApp", "WhatsApp", "Брат Рустам")
+}
+
+class MainActivity : FragmentActivity() {
+    private val sharedDraftTextState = mutableStateOf<String?>(null)
+    private val sharedChannelState = mutableStateOf<String?>("SMS")
+    private val openAssistantTickState = mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val core = EngineHolder.get(applicationContext)
+        handleIncomingShareIntent(intent)
 
         setContent {
             MaterialTheme {
-                ArgonWalletApp(core = core)
+                ArgonWalletApp(
+                    core = core,
+                    sharedDraftText = sharedDraftTextState.value,
+                    sharedChannel = sharedChannelState.value,
+                    openAssistantTick = openAssistantTickState.intValue
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        val text = intent?.getStringExtra(ShareReceiverActivity.EXTRA_SHARED_MESSAGE_TEXT)?.trim()
+        if (!text.isNullOrEmpty()) {
+            sharedDraftTextState.value = text
+            sharedChannelState.value =
+                intent.getStringExtra(ShareReceiverActivity.EXTRA_SHARED_SOURCE_CHANNEL) ?: "SMS"
+            openAssistantTickState.intValue += 1
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Освобождаем весовую память и KV-кэш LLM при уходе приложения в фон (мобильный бюджет ОЗУ).
+        EngineHolder.unloadLlmIfLoaded()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            EngineHolder.unloadLlmIfLoaded()
         }
     }
 }
 
 @Composable
-fun ArgonWalletApp(core: uniffi.argon_core.ArgonCore) {
+fun ArgonWalletApp(
+    core: uniffi.argon_core.ArgonCore,
+    sharedDraftText: String? = null,
+    sharedChannel: String? = null,
+    openAssistantTick: Int = 0
+) {
     var screen by remember { mutableStateOf(ActiveScreen.WALLET) }
     var cards by remember { mutableStateOf(core.listUserCards()) }
     var totalBalanceTiyin by remember { mutableLongStateOf(core.getTotalBalanceTiyin()) }
     var contacts by remember { mutableStateOf(core.listContacts()) }
     var transactions by remember { mutableStateOf(core.listRecentTransactions(50u)) }
+
+    LaunchedEffect(openAssistantTick) {
+        if (openAssistantTick > 0) {
+            screen = ActiveScreen.ASSISTANT
+        }
+    }
 
     var activeCardIndex by remember {
         val defaultIdx = cards.indexOfFirst { it.isDefault }.coerceAtLeast(0)
@@ -569,6 +649,8 @@ fun ArgonWalletApp(core: uniffi.argon_core.ArgonCore) {
                 FigmaAssistantScreen(
                     core = core,
                     activeCard = activeCard,
+                    initialSharedText = sharedDraftText,
+                    initialSharedChannel = sharedChannel,
                     onStateUpdated = { refreshState() },
                     onBack = { screen = ActiveScreen.WALLET }
                 )
@@ -1100,23 +1182,116 @@ fun FigmaTxHistoryCard(
 }
 
 /**
- * Модальный ассистент TingeAI (Tier 0 Russian Voice / Text NLP Engine)
+ * Русскоязычный AI-ассистент TingeAI (Tier 0 -> локальная Qwen3-1.7B GGUF через llama.cpp).
+ * Всегда требует явного подтверждения пользователя кнопкой «Оплатить» / биометрией
+ * перед любым переводом или сохранением расписания автоплатежа.
  */
 @Composable
 fun FigmaAssistantScreen(
     core: uniffi.argon_core.ArgonCore,
     activeCard: Card?,
+    initialSharedText: String? = null,
+    initialSharedChannel: String? = null,
     onStateUpdated: () -> Unit,
     onBack: () -> Unit
 ) {
-    var inputText by remember { mutableStateOf("Узум, скинь папе 50 тысяч сум") }
-    var executionOutcome by remember { mutableStateOf<CommandExecutionOutcome?>(null) }
+    val context = LocalContext.current
+    val activity = context as? FragmentActivity
+    val scope = rememberCoroutineScope()
+
+    var inputSource by remember {
+        mutableStateOf(
+            when (initialSharedChannel) {
+                "Telegram" -> AssistantInputSource.TELEGRAM
+                "WhatsApp" -> AssistantInputSource.WHATSAPP
+                "SMS" -> if (!initialSharedText.isNullOrEmpty()) AssistantInputSource.SMS else AssistantInputSource.COMMAND
+                else -> AssistantInputSource.COMMAND
+            }
+        )
+    }
+    var senderLabel by remember(initialSharedChannel) {
+        mutableStateOf(
+            when (initialSharedChannel) {
+                "Telegram" -> "Мама"
+                "WhatsApp" -> "Брат Рустам"
+                "SMS" -> "Hududgaz"
+                else -> ""
+            }
+        )
+    }
+    var inputText by remember(initialSharedText) {
+        mutableStateOf(initialSharedText ?: "Узум, скинь папе 50 тысяч сум")
+    }
+
+    var llmStatus by remember { mutableStateOf(core.llmStatus()) }
+    var llmStats by remember { mutableStateOf<LlmRuntimeStats?>(core.llmStats()) }
+    var downloadState by remember { mutableStateOf<ModelDownloadState>(ModelDownloadState.Idle) }
+    var modelFilePresent by remember { mutableStateOf(LocalModelManager.resolveLocalModelFile(context) != null) }
+    var isRunningInference by remember { mutableStateOf(false) }
+
+    var proposal by remember { mutableStateOf<CommandProposal?>(null) }
+    var infoBanner by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        llmStatus = core.llmStatus()
+        llmStats = core.llmStats()
+        modelFilePresent = LocalModelManager.resolveLocalModelFile(context) != null
+    }
+
+    fun executeConfirmedPendingTx(pending: PendingTransaction) {
+        val runImmediate = {
+            executeConfirmedPendingTxImmediate(
+                core = core,
+                pending = pending,
+                onSuccess = { msg ->
+                    proposal = null
+                    infoBanner = msg
+                    errorMessage = null
+                    onStateUpdated()
+                },
+                onErr = { err -> errorMessage = err }
+            )
+        }
+
+        if (pending.requiresBiometric && activity != null) {
+            val canBio = BiometricManager.from(activity)
+                .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+            if (canBio == BiometricManager.BIOMETRIC_SUCCESS) {
+                val executor = ContextCompat.getMainExecutor(activity)
+                val prompt = BiometricPrompt(
+                    activity,
+                    executor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            runImmediate()
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            errorMessage = "Подтверждение отменено: $errString"
+                        }
+                    }
+                )
+                val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("Подтвердите платёж в Tinge")
+                    .setSubtitle("${pending.recipientDisplay} — ${Money.formatTiyinToUzs(pending.amountTiyin)}")
+                    .setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                    .build()
+                prompt.authenticate(promptInfo)
+                return
+            }
+        }
+        runImmediate()
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(24.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1129,68 +1304,248 @@ fun FigmaAssistantScreen(
                 modifier = Modifier.clickable { onBack() }
             )
             Text(
-                text = "TingeAI Assistant",
+                text = "Ассистент Tinge",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold
             )
             Spacer(modifier = Modifier.width(48.dp))
         }
 
-        Spacer(modifier = Modifier.height(24.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
-        Text(
-            text = "Быстрые голосовые и текстовые команды (Tier 0):",
-            fontSize = 14.sp,
-            color = Color.Gray
-        )
+        // Панель локальной LLM Qwen3-1.7B Q4_K_M + метрики памяти/задержки
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color.White)
+                .border(1.dp, Color(0xFFE7E3EE), RoundedCornerShape(16.dp))
+                .padding(14.dp)
+        ) {
+            Text(
+                text = when (val st = llmStatus) {
+                    is LlmStatus.Ready -> "Локальная модель Qwen3-1.7B готова (${st.modelId})"
+                    is LlmStatus.Loading -> "Загрузка весов Qwen3-1.7B в память..."
+                    is LlmStatus.Failed -> "Ошибка LLM: ${st.reason}"
+                    is LlmStatus.NotLoaded -> if (modelFilePresent) {
+                        "Модель Qwen3-1.7B (1.28 ГБ) скачана, не в ОЗУ"
+                    } else {
+                        "Модель Qwen3-1.7B (1.28 ГБ) не скачана (работает Tier 0)"
+                    }
+                },
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFF222A2A)
+            )
 
-        Spacer(modifier = Modifier.height(10.dp))
+            llmStats?.let { st ->
+                val rssMb = st.lastRssBytes.toDouble() / (1024.0 * 1024.0)
+                Text(
+                    text = "KV: ${st.kvCacheType} | n_ctx=${st.nCtx} | Префикс=${st.prefixTokensCached} ток. | Задержка=${st.lastTotalMs} мс | RAM=${"%.0f".format(rssMb)} МиБ",
+                    fontSize = 11.sp,
+                    color = Color(0xFF6536A5),
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
 
-        listOf(
-            "Узум, скинь папе 50 тысяч сум",
-            "переведи маттео 150000 сум",
-            "сколько денег на капиталбанке?",
-            "сколько я потратил в этом месяце?"
-        ).forEach { preset ->
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color.White)
-                    .clickable { inputText = preset }
-                    .padding(12.dp)
-            ) {
-                Text("«$preset»", fontSize = 13.sp, color = Color(0xFF6536A5))
+            when (val ds = downloadState) {
+                is ModelDownloadState.Downloading -> {
+                    val progress = if (ds.totalBytes > 0) (ds.downloadedBytes.toFloat() / ds.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                    Text(
+                        text = "Скачивание GGUF: ${ds.downloadedBytes / (1024 * 1024)} / ${ds.totalBytes / (1024 * 1024)} МиБ",
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+                }
+                is ModelDownloadState.Verifying -> {
+                    Text("Проверка SHA-256 контрольной суммы...", fontSize = 12.sp, color = Color(0xFF6536A5))
+                }
+                is ModelDownloadState.Error -> {
+                    Text(ds.message, fontSize = 12.sp, color = Color(0xFF991B1B))
+                }
+                else -> {}
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (modelFilePresent) {
+                    if (llmStatus is LlmStatus.Ready) {
+                        OutlinedButton(
+                            onClick = {
+                                core.llmUnload()
+                                llmStatus = core.llmStatus()
+                                llmStats = core.llmStats()
+                            }
+                        ) {
+                            Text("Выгрузить ОЗУ", fontSize = 12.sp)
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    llmStatus = LlmStatus.Loading
+                                    val res = LocalModelManager.loadModelIfPresent(context, core)
+                                    llmStatus = core.llmStatus()
+                                    llmStats = core.llmStats()
+                                    if (res.isFailure) {
+                                        errorMessage = res.exceptionOrNull()?.message
+                                    }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6536A5))
+                        ) {
+                            Text("Загрузить Qwen3-1.7B", fontSize = 12.sp, color = Color.White)
+                        }
+                    }
+                } else {
+                    Button(
+                        enabled = downloadState !is ModelDownloadState.Downloading && downloadState !is ModelDownloadState.Verifying,
+                        onClick = {
+                            scope.launch {
+                                val dl = LocalModelManager.downloadAndVerifyLlm(context, core) { st ->
+                                    downloadState = st
+                                }
+                                if (dl.isSuccess) {
+                                    modelFilePresent = true
+                                    LocalModelManager.loadModelIfPresent(context, core)
+                                    llmStatus = core.llmStatus()
+                                    llmStats = core.llmStats()
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6536A5))
+                    ) {
+                        Text("Скачать Qwen3-1.7B (1.28 ГБ)", fontSize = 12.sp, color = Color.White)
+                    }
+                }
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
+
+        // Выбор источника данных (Голос/Команда, SMS, Telegram, WhatsApp — только источник данных)
+        Text("Источник сообщения:", fontSize = 13.sp, color = Color.Gray)
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AssistantInputSource.entries.forEach { src ->
+                val selected = inputSource == src
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(if (selected) Color(0xFF151515) else Color.White)
+                        .border(1.dp, Color(0xFFDAD5E3), RoundedCornerShape(20.dp))
+                        .clickable {
+                            inputSource = src
+                            if (src != AssistantInputSource.COMMAND && senderLabel.isEmpty()) {
+                                senderLabel = src.defaultSender
+                            }
+                        }
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = src.labelRu,
+                        fontSize = 12.sp,
+                        color = if (selected) Color.White else Color(0xFF222A2A),
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Text("Быстрые сценарии (RU):", fontSize = 13.sp, color = Color.Gray)
+        Spacer(modifier = Modifier.height(6.dp))
+        val presets = listOf(
+            Triple(AssistantInputSource.COMMAND, "", "Узум, скинь папе 50 тысяч сум"),
+            Triple(AssistantInputSource.COMMAND, "", "Переведи брату Рустаму сто тысяч сум"),
+            Triple(AssistantInputSource.SMS, "Hududgaz", "Задолженность за газ 84 000 сум до 20 числа, л/с 44551"),
+            Triple(AssistantInputSource.TELEGRAM, "Мама", "Сынок, переведи мне пожалуйста 150 000 сум на продукты"),
+            Triple(AssistantInputSource.COMMAND, "", "Настрой автоплатёж за свет 120 000 сум 15 числа каждый месяц"),
+            Triple(AssistantInputSource.COMMAND, "", "Переведи папе 50 000 или 100 000 сум")
+        )
+        presets.forEach { (src, snd, text) ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 3.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White)
+                    .clickable {
+                        inputSource = src
+                        senderLabel = snd
+                        inputText = text
+                    }
+                    .padding(10.dp)
+            ) {
+                val prefix = if (src == AssistantInputSource.COMMAND) "" else "[${src.labelRu} $snd]: "
+                Text("$prefix«$text»", fontSize = 12.sp, color = Color(0xFF6536A5))
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (inputSource != AssistantInputSource.COMMAND) {
+            OutlinedTextField(
+                value = senderLabel,
+                onValueChange = { senderLabel = it },
+                label = { Text("Отправитель (${inputSource.labelRu})") },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
 
         OutlinedTextField(
             value = inputText,
             onValueChange = { inputText = it },
-            label = { Text("Команда на русском") },
+            label = { Text("Команда или текст сообщения") },
             modifier = Modifier.fillMaxWidth()
         )
 
         Spacer(modifier = Modifier.height(12.dp))
 
         Button(
+            enabled = !isRunningInference && activeCard != null,
             onClick = {
+                val cardId = activeCard?.id ?: return@Button
                 errorMessage = null
-                executionOutcome = null
-                try {
-                    val nowTs = System.currentTimeMillis() / 1000L
-                    val outcome = core.executeVoiceOrTextCommand(
-                        rawTranscription = inputText,
-                        origin = TxOrigin.VOICE,
-                        nowTs = nowTs
-                    )
-                    executionOutcome = outcome
-                    onStateUpdated()
-                } catch (e: Exception) {
-                    errorMessage = e.message ?: "Ошибка выполнения команды"
+                infoBanner = null
+                proposal = null
+                isRunningInference = true
+                scope.launch {
+                    try {
+                        val result = withContext(Dispatchers.IO) {
+                            val nowTs = System.currentTimeMillis() / 1000L
+                            if (inputSource == AssistantInputSource.COMMAND) {
+                                if (core.llmStatus() is LlmStatus.Ready) {
+                                    core.proposeCommandWithLlmRu(cardId, inputText, TxOrigin.VOICE, nowTs)
+                                } else {
+                                    core.proposeCommandRu(cardId, inputText, TxOrigin.VOICE, nowTs)
+                                }
+                            } else {
+                                core.analyzeMessageWithLlmRu(
+                                    sourceCardId = cardId,
+                                    channel = inputSource.channelTag,
+                                    senderLabel = senderLabel,
+                                    messageText = inputText,
+                                    nowTs = nowTs
+                                )
+                            }
+                        }
+                        proposal = result
+                        llmStats = core.llmStats()
+                    } catch (e: Exception) {
+                        errorMessage = e.message ?: "Ошибка разбора команды"
+                    } finally {
+                        isRunningInference = false
+                    }
                 }
             },
             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF151515)),
@@ -1199,49 +1554,150 @@ fun FigmaAssistantScreen(
                 .fillMaxWidth()
                 .height(50.dp)
         ) {
-            Text("Выполнить через ArgonCore", color = Color.White)
+            if (isRunningInference) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.dp
+                )
+            } else {
+                Text("Распознать и подготовить", color = Color.White)
+            }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
-        executionOutcome?.let { outcome ->
-            when (outcome) {
-                is CommandExecutionOutcome.PendingPayment -> {
-                    val p = outcome.proposal
-                    Box(
+        infoBanner?.let { okMsg ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xFFEBFBEE))
+                    .padding(14.dp)
+            ) {
+                Text("✅ $okMsg", fontWeight = FontWeight.SemiBold, color = Color(0xFF1B5E20))
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+        }
+
+        proposal?.let { p ->
+            when (p) {
+                is CommandProposal.PaymentProposed -> {
+                    val tx = p.pendingTx
+                    val tierLabel = when (val t = p.tier) {
+                        is ParseTier.Tier0 -> "Tier 0 (правила)"
+                        is ParseTier.Tier1 -> "${t.modelId} • ${t.latencyMs} мс"
+                    }
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(16.dp))
                             .background(Color(0xFFEBFBEE))
                             .padding(16.dp)
                     ) {
-                        Column {
-                            Text("✅ Платёж подготовлен!", fontWeight = FontWeight.Bold, color = Color(0xFF1B5E20))
-                            Text("Сумма: ${Money.formatTiyinToUzs(p.amountTiyin)}")
-                            Text("Назначение: ${p.rawSourceText}")
-                            Spacer(modifier = Modifier.height(8.dp))
+                        Text("Требуется подтверждение", fontWeight = FontWeight.Bold, color = Color(0xFF1B5E20))
+                        Text(p.summaryRu, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+                        Text(
+                            "Сумма: ${Money.formatTiyinToUzs(tx.amountTiyin)} • Источник: $tierLabel",
+                            fontSize = 12.sp,
+                            color = Color(0xFF2E7D32)
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
-                                onClick = {
-                                    val nowTs = System.currentTimeMillis() / 1000L
-                                    core.confirmAndExecuteTx(
-                                        pendingTxId = p.id,
-                                        authProof = AuthProof.BiometricOrButtonConfirmed(
-                                            signedPayloadHash = p.payloadHash,
-                                            keystoreSignatureHex = ConfirmationSigner.signPayloadHashHex(p.payloadHash)
-                                        ),
-                                        nowTs = nowTs
-                                    )
-                                    onStateUpdated()
-                                    onBack()
-                                },
+                                onClick = { executeConfirmedPendingTx(tx) },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B5E20))
                             ) {
-                                Text("Подтвердить биометрией / кнопкой")
+                                Text("Оплатить ${Money.formatTiyinToUzs(tx.amountTiyin)}", color = Color.White)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    core.cancelPendingTx(tx.id)
+                                    proposal = null
+                                }
+                            ) {
+                                Text("Отмена")
                             }
                         }
                     }
                 }
-                is CommandExecutionOutcome.InfoQueryAnswer -> {
+                is CommandProposal.BillScheduleProposed -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFFEEF2FF))
+                            .padding(16.dp)
+                    ) {
+                        Text("Предложение автоплатежа", fontWeight = FontWeight.Bold, color = Color(0xFF1E3A8A))
+                        Text(p.summaryRu, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    val nowTs = System.currentTimeMillis() / 1000L
+                                    core.confirmScheduleBillProposal(
+                                        title = p.title,
+                                        category = p.category,
+                                        recipientDisplay = p.recipientDisplay,
+                                        recipientToken = p.recipientToken,
+                                        expectedAmountTiyin = p.amountTiyin,
+                                        dueDayOfMonth = p.dueDayOfMonth,
+                                        nextDueAt = nowTs + 86_400L * 30L
+                                    )
+                                    proposal = null
+                                    infoBanner = "Регулярный платёж «${p.title}» (${p.dueDayOfMonth}-го числа) сохранён."
+                                    onStateUpdated()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3A8A))
+                            ) {
+                                Text("Подтвердить автоплатёж", color = Color.White)
+                            }
+                            OutlinedButton(onClick = { proposal = null }) {
+                                Text("Отмена")
+                            }
+                        }
+                    }
+                }
+                is CommandProposal.Disambiguation -> {
+                    val cardId = activeCard?.id
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFFF3E8FF))
+                            .padding(16.dp)
+                    ) {
+                        Text("Уточните получателя («${p.alias}»):", fontWeight = FontWeight.Bold, color = Color(0xFF581C87))
+                        Spacer(modifier = Modifier.height(8.dp))
+                        p.candidates.forEach { cand ->
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                                onClick = {
+                                    if (cardId != null) {
+                                        val nowTs = System.currentTimeMillis() / 1000L
+                                        val pending = core.createTransferProposalByContactId(
+                                            sourceCardId = cardId,
+                                            contactId = cand.contactId,
+                                            amountTiyin = p.amountTiyin,
+                                            rawSourceText = inputText,
+                                            origin = TxOrigin.TEXT,
+                                            nowTs = nowTs
+                                        )
+                                        proposal = CommandProposal.PaymentProposed(
+                                            pendingTx = pending,
+                                            summaryRu = "Подготовлен перевод ${Money.formatTiyinToUzs(p.amountTiyin)} для «${cand.displayName}»",
+                                            tier = p.tier
+                                        )
+                                    }
+                                }
+                            ) {
+                                Text("${cand.displayName} (${cand.cardPanMasked})")
+                            }
+                        }
+                    }
+                }
+                is CommandProposal.SpendSummary -> {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1249,10 +1705,10 @@ fun FigmaAssistantScreen(
                             .background(Color(0xFFF3E8FF))
                             .padding(16.dp)
                     ) {
-                        Text(outcome.answerText, color = Color(0xFF581C87), fontWeight = FontWeight.Medium)
+                        Text(p.summaryRu, color = Color(0xFF581C87), fontWeight = FontWeight.Medium)
                     }
                 }
-                is CommandExecutionOutcome.ClarificationRequired -> {
+                is CommandProposal.NeedsClarification -> {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1260,27 +1716,38 @@ fun FigmaAssistantScreen(
                             .background(Color(0xFFFEF3C7))
                             .padding(16.dp)
                     ) {
-                        Text("Уточнение: ${outcome.promptQuestion}", color = Color(0xFF92400E))
-                    }
-                }
-                is CommandExecutionOutcome.ExecutionFailed -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xFFFEE2E2))
-                            .padding(16.dp)
-                    ) {
-                        Text("Ошибка: ${outcome.reason}", color = Color(0xFF991B1B))
+                        Text("Уточните детали: ${p.questionRu}", color = Color(0xFF92400E))
                     }
                 }
             }
         }
 
-            errorMessage?.let { err ->
-                Text(err, color = Color.Red, modifier = Modifier.padding(top = 8.dp))
-            }
+        errorMessage?.let { err ->
+            Text(err, color = Color.Red, modifier = Modifier.padding(top = 8.dp))
         }
+    }
+}
+
+private fun executeConfirmedPendingTxImmediate(
+    core: uniffi.argon_core.ArgonCore,
+    pending: PendingTransaction,
+    onSuccess: (String) -> Unit,
+    onErr: (String) -> Unit
+) {
+    try {
+        val nowTs = System.currentTimeMillis() / 1000L
+        val sigHex = ConfirmationSigner.signPayloadHashHex(pending.payloadHash)
+        val receipt = core.confirmAndExecuteTx(
+            pendingTxId = pending.id,
+            authProof = AuthProof.BiometricOrButtonConfirmed(
+                signedPayloadHash = pending.payloadHash,
+                keystoreSignatureHex = sigHex
+            ),
+            nowTs = nowTs
+        )
+        onSuccess("Перевод выполнен: ${Money.formatTiyinToUzs(receipt.amountTiyin)} -> ${pending.recipientDisplay}")
+    } catch (e: Exception) {
+        onErr(e.message ?: "Ошибка подтверждения")
     }
 }
 

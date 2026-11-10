@@ -1,0 +1,11 @@
+root ::= transfer-s | pay-bill-s | schedule-bill-s | query-spend-s | ask-clarify-s
+transfer-s ::= "transfer_money\",\"recipient\":\"" safe-str "\",\"amount_span\":\"" safe-str "\"}"
+pay-bill-s ::= "pay_bill\",\"service\":\"" safe-str "\",\"amount_span\":\"" safe-str "\"}"
+schedule-bill-s ::= "schedule_bill_payment\",\"title\":\"" safe-str "\",\"category\":\"" bill-cat "\",\"amount_span\":\"" safe-str "\",\"due_day\":" day-num "}"
+query-spend-s ::= "query_spend\",\"category\":\"" spend-cat "\"}"
+ask-clarify-s ::= "ask_clarification\",\"reason\":\"" clarify-code "\"}"
+clarify-code ::= "MISSING_AMOUNT" | "MISSING_RECIPIENT" | "MULTIPLE_AMOUNTS" | "NOT_FINANCIAL" | "POLICY_BLOCKED" | "UNCLEAR_INTENT"
+bill-cat ::= "UTILITIES" | "EDUCATION" | "TELECOM" | "RENT" | "OTHER"
+spend-cat ::= "TAXI" | "GROCERIES" | "UTILITIES" | "RENT" | "EDUCATION" | "ALL"
+day-num ::= [1-9] | [12][0-9] | "3"[01]
+safe-str ::= [^"\\\n\r]*

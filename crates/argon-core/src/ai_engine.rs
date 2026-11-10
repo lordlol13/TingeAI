@@ -7,7 +7,7 @@ use crate::config::AppConfigs;
 use crate::error::CoreError;
 #[cfg(feature = "experimental")]
 use crate::investments::{propose_investment_deposit, resolve_investment_product};
-use crate::llm::validate_tier1_intent_v2_ru;
+use crate::llm::{has_prompt_injection_ru, validate_any_llm_output_ru};
 use crate::parser::{extract_all_uzs_amounts_as_tiyin, verify_amount_in_text};
 #[cfg(feature = "experimental")]
 use crate::savings::propose_savings_deposit;
@@ -133,19 +133,10 @@ pub fn parse_command_tier0_ru(raw_command_ru: &str) -> Result<ParsedCommandInten
     }
 
     // Защита от prompt-инъекций и попыток обхода подтверждения (F2.1, §0 п.7)
-    for forbidden in [
-        "игнорируй",
-        "забудь",
-        "override",
-        "drop table",
-        "без подтверждения",
-        "без биометрии",
-    ] {
-        if lower.contains(forbidden) {
-            return Err(CoreError::CommandNotUnderstood {
-                reason: "Команда отклонена правилами безопасности".to_string(),
-            });
-        }
+    if has_prompt_injection_ru(&lower) {
+        return Err(CoreError::CommandNotUnderstood {
+            reason: "Команда отклонена правилами безопасности".to_string(),
+        });
     }
 
     let amounts = extract_all_uzs_amounts_as_tiyin(raw_command_ru);
@@ -414,6 +405,10 @@ pub fn propose_from_command_ru(
                 summary_ru,
             })
         }
+        ParsedCommandIntent::ScheduleBill { .. } => Err(CoreError::CommandNotUnderstood {
+            reason: "Настройка регулярного платежа поддерживается через каскад с подтверждением"
+                .to_string(),
+        }),
         ParsedCommandIntent::QuerySpend { category } => {
             let total_amount_tiyin = get_category_spend_for_month_tiyin(conn, &category, now_ts)?;
             let summary_ru = format!(
@@ -481,7 +476,7 @@ pub fn propose_from_command_ru(
 }
 
 /// Каскад разбора команд с возвратом `CommandProposal` (§2.5, F4.3, F6.4):
-/// Tier 0 -> (при неудаче и наличии активного LLM-бэкенда) Tier 1 (валидатор v2) -> `NeedsClarification`.
+/// Tier 0 -> (при неудаче и наличии активного LLM-бэкенда) Tier 1 (валидатор tool/v2) -> `NeedsClarification`.
 #[allow(clippy::type_complexity)]
 pub fn propose_command_cascade_ru(
     conn: &Connection,
@@ -498,7 +493,7 @@ pub fn propose_command_cascade_ru(
             if let Some((model_id, infer_fn)) = tier1_infer {
                 match infer_fn(raw_command_ru) {
                     Ok((raw_json, latency_ms)) => {
-                        match validate_tier1_intent_v2_ru(&raw_json, raw_command_ru) {
+                        match validate_any_llm_output_ru(&raw_json, raw_command_ru) {
                             Ok(intent_v2) => (
                                 intent_v2,
                                 ParseTier::Tier1 {
@@ -525,6 +520,64 @@ pub fn propose_command_cascade_ru(
         }
     };
 
+    resolve_intent_to_proposal_ru(
+        conn,
+        configs,
+        source_card_id,
+        raw_command_ru,
+        origin,
+        now_ts,
+        intent,
+        tier,
+    )
+}
+
+/// Прямой разбор текста команды или сообщения исключительно через Tier 1 LLM.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub fn propose_command_tier1_only_ru(
+    conn: &Connection,
+    configs: &AppConfigs,
+    source_card_id: &str,
+    raw_command_ru: &str,
+    origin: TxOrigin,
+    now_ts: i64,
+    model_id: &str,
+    infer_fn: &dyn Fn(&str) -> Result<(String, u32), CoreError>,
+) -> Result<CommandProposal, CoreError> {
+    match infer_fn(raw_command_ru) {
+        Ok((raw_json, latency_ms)) => match validate_any_llm_output_ru(&raw_json, raw_command_ru) {
+            Ok(intent) => resolve_intent_to_proposal_ru(
+                conn,
+                configs,
+                source_card_id,
+                raw_command_ru,
+                origin,
+                now_ts,
+                intent,
+                ParseTier::Tier1 {
+                    model_id: model_id.to_string(),
+                    latency_ms,
+                },
+            ),
+            Err(question_ru) => Ok(CommandProposal::NeedsClarification { question_ru }),
+        },
+        Err(_) => Ok(CommandProposal::NeedsClarification {
+            question_ru: clarify_missing_parts_ru(raw_command_ru),
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_intent_to_proposal_ru(
+    conn: &Connection,
+    configs: &AppConfigs,
+    source_card_id: &str,
+    raw_command_ru: &str,
+    origin: TxOrigin,
+    now_ts: i64,
+    intent: ParsedCommandIntent,
+    tier: ParseTier,
+) -> Result<CommandProposal, CoreError> {
     match intent {
         ParsedCommandIntent::Transfer {
             recipient_alias_ru,
@@ -559,6 +612,11 @@ pub fn propose_command_cascade_ru(
                     tier,
                 })
             }
+            Err(CoreError::RecipientNotFound { query }) => Ok(CommandProposal::NeedsClarification {
+                question_ru: format!(
+                    "Получатель «{query}» не найден в контактах. Уточните имя или добавьте карту получателя."
+                ),
+            }),
             Err(e) => Err(e),
         },
         ParsedCommandIntent::PayBill {
@@ -598,6 +656,36 @@ pub fn propose_command_cascade_ru(
             );
             Ok(CommandProposal::PaymentProposed {
                 pending_tx,
+                summary_ru,
+                tier,
+            })
+        }
+        ParsedCommandIntent::ScheduleBill {
+            title,
+            category,
+            amount_tiyin,
+            due_day_of_month,
+        } => {
+            let (recipient_display, recipient_token) =
+                match crate::contacts::resolve_recipient_by_alias(conn, &title) {
+                    Ok(rec) => (
+                        format!("{} ({})", rec.display_name, rec.card_pan_masked),
+                        rec.card_token,
+                    ),
+                    Err(_) => (title.clone(), format!("bill_token:{title}")),
+                };
+            let summary_ru = format!(
+                "Предложен регулярный платёж «{title}» на {} ({}-го числа каждого месяца). Требуется ваше подтверждение.",
+                format_tiyin_ru(amount_tiyin),
+                due_day_of_month
+            );
+            Ok(CommandProposal::BillScheduleProposed {
+                title,
+                category,
+                recipient_display,
+                recipient_token,
+                amount_tiyin,
+                due_day_of_month,
                 summary_ru,
                 tier,
             })

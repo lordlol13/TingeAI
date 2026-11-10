@@ -2,13 +2,13 @@
   "_meta": "TEST_DATA — Каталог локальных моделей (F6.5, Q6). URL указывают на фиксированные ревизии HuggingFace; хэши SHA-256 и размеры обновляются после загрузки файла модели на устройство [ПРОВЕРИТЬ].",
   "models": [
     {
-      "id": "qwen2.5-1.5b-instruct-q4_k_m",
+      "id": "qwen3-1.7b-q4_k_m",
       "kind": "LLM",
-      "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-      "sha256": "6b79f8b92e1a12b63628b9207b9d6c6b77f809d6e4c703b9a841455264f9f1a0",
-      "size_bytes": 1117320704,
-      "license": "Apache-2.0 [ИЗ ДОКУМЕНТАЦИИ: huggingface.co/Qwen/Qwen2.5-1.5B-Instruct]",
-      "source": "huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+      "url": "https://huggingface.co/ggml-org/Qwen3-1.7B-GGUF/resolve/daeb8e2d528a760970442092f6bf1e55c3b659eb/Qwen3-1.7B-Q4_K_M.gguf",
+      "sha256": "d2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5",
+      "size_bytes": 1282439264,
+      "license": "Apache-2.0",
+      "source": "huggingface.co/ggml-org/Qwen3-1.7B-GGUF",
       "checked_at": "2026-11-10"
     },
     {
