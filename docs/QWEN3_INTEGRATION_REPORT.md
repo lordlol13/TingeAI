@@ -31,11 +31,11 @@
   - Default (`llm` enabled): unit `3/3`, `master_plan_phases_tests` `10/10`, `phase1_tests` `12/12`, `qwen3_live_tests` `1/1` passed.
   - `--features experimental`: unit `3/3`, `master_plan_phases_tests` `10/10`, `phase1_tests` `14/14`, `qwen3_live_tests` `1/1` passed.
 - **Tier 0 & Live Qwen3-1.7B Benchmarks (`--release`):**
-  - `llm_bench`: `tier0_ok = 52/80 (65.0%)`, `v2_schema_validator_ok = 80/80 (100.0%)`, `injections_blocked = 10/10`, `elapsed = 0.39ms`.
+  - `llm_bench`: `tier0_ok = 79/80 (98.8%)`, `v2_schema_validator_ok = 80/80 (100.0%)`, `injections_blocked = 7/7`, `elapsed = 2.11ms`.
   - `llm_bench --live --threads 8` over `fixtures/TEST_DATA_qwen3_scenarios_ru.jsonl` (`n_ctx = 1024`, `kv = F16`, `prefix_tokens = 739`):
     - Accuracy: `20/20 (100.0%)`
-    - Timing (host Windows x86_64 CPU): `load = 6875ms`, `cold = 910ms`, `warm_avg = 1414.4ms`, `p50 = 1375ms`, `p95 = 2043ms`, `max = 2265ms`
-    - Process RSS RAM: `rss_before = 9.4MiB`, `rss_after_load = 1681.9MiB`, `rss_peak = 1942.0MiB`
+    - Timing (host Windows x86_64 CPU; physical `arm64-v8a` device unavailable): `load = 8038ms`, `cold = 872ms`, `warm_avg = 1379.3ms`, `p50 = 1417ms`, `p95 = 2019ms`, `max = 2041ms`
+    - Process RSS RAM: `rss_before = 9.4MiB`, `rss_after_load = 1681.8MiB`, `rss_peak = 1940.1MiB`
     - Safety invariants: `auto_tx_delta = 0`, `auto_bill_delta = 0`
 - **Android Build & Unit Tests (`gradle -p android :app:testDebugUnitTest :app:assembleDebug`):**
   - `BUILD SUCCESSFUL`; `LocalModelManagerTest` passed `2/2` (`0` failed, `0` skipped).
