@@ -1,10 +1,15 @@
 package uz.tingeai.argon
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.AnimatedContent
@@ -33,6 +38,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -42,6 +48,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -83,6 +90,7 @@ import uniffi.argon_core.ParseTier
 import uniffi.argon_core.PendingTransaction
 import uniffi.argon_core.TransactionRecord
 import uniffi.argon_core.TxOrigin
+import uniffi.argon_core.VoiceConfirmationDecision
 import uz.tingeai.argon.llm.LocalModelManager
 import uz.tingeai.argon.llm.ModelDownloadState
 import uz.tingeai.argon.notifications.ShareReceiverActivity
@@ -1232,6 +1240,103 @@ fun FigmaAssistantScreen(
     var proposal by remember { mutableStateOf<CommandProposal?>(null) }
     var infoBanner by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var voiceConfirmTarget by remember { mutableStateOf<PendingTransaction?>(null) }
+    var voiceConfirmDraft by remember { mutableStateOf("") }
+
+    fun runAnalyze(overrideText: String? = null, forceCommandSource: Boolean = false) {
+        val cardId = activeCard?.id ?: return
+        val effectiveText = overrideText ?: inputText
+        val effectiveSource = if (forceCommandSource) AssistantInputSource.COMMAND else inputSource
+        errorMessage = null
+        infoBanner = null
+        proposal = null
+        isRunningInference = true
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val nowTs = System.currentTimeMillis() / 1000L
+                    if (effectiveSource == AssistantInputSource.COMMAND) {
+                        if (core.llmStatus() is LlmStatus.Ready) {
+                            core.proposeCommandWithLlmRu(cardId, effectiveText, TxOrigin.VOICE, nowTs)
+                        } else {
+                            core.proposeCommandRu(cardId, effectiveText, TxOrigin.VOICE, nowTs)
+                        }
+                    } else {
+                        core.analyzeMessageWithLlmRu(
+                            sourceCardId = cardId,
+                            channel = effectiveSource.channelTag,
+                            senderLabel = senderLabel,
+                            messageText = effectiveText,
+                            nowTs = nowTs
+                        )
+                    }
+                }
+                proposal = result
+                llmStats = core.llmStats()
+            } catch (e: Exception) {
+                errorMessage = e.message ?: "Ошибка разбора команды"
+            } finally {
+                isRunningInference = false
+            }
+        }
+    }
+
+    fun handleVoiceConfirmationPhrase(pending: PendingTransaction, spoken: String) {
+        try {
+            val nowTs = System.currentTimeMillis() / 1000L
+            when (core.evaluateVoiceConfirmationPhraseRu(spoken)) {
+                VoiceConfirmationDecision.CONFIRMED -> {
+                    val receipt = core.confirmAndExecuteTx(
+                        pendingTxId = pending.id,
+                        authProof = AuthProof.VoiceConfirmed(signedPayloadHash = pending.payloadHash),
+                        nowTs = nowTs
+                    )
+                    proposal = null
+                    infoBanner = "Голосом подтверждено: ${Money.formatTiyinToUzs(receipt.amountTiyin)} -> ${pending.recipientDisplay}"
+                    errorMessage = null
+                    onStateUpdated()
+                }
+                VoiceConfirmationDecision.CANCELLED -> {
+                    core.cancelPendingTx(pending.id)
+                    proposal = null
+                    infoBanner = "Платёж отменён по голосовой команде"
+                }
+                VoiceConfirmationDecision.UNCLEAR -> {
+                    errorMessage = "Не удалось однозначно распознать подтверждение. Скажите «Да, оплатить» или нажмите кнопку «Оплатить»."
+                }
+            }
+        } catch (e: Exception) {
+            errorMessage = e.message ?: "Ошибка голосового подтверждения"
+        }
+    }
+
+    val voiceCommandLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val matches = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val heard = matches?.firstOrNull()?.trim().orEmpty()
+            if (heard.isNotEmpty()) {
+                inputSource = AssistantInputSource.COMMAND
+                inputText = heard
+                runAnalyze(overrideText = heard, forceCommandSource = true)
+            }
+        }
+    }
+
+    val voiceConfirmLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val target = voiceConfirmTarget ?: return@rememberLauncherForActivityResult
+        if (res.resultCode == Activity.RESULT_OK) {
+            val matches = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val heard = matches?.firstOrNull()?.trim().orEmpty()
+            if (heard.isNotEmpty()) {
+                voiceConfirmTarget = null
+                handleVoiceConfirmationPhrase(target, heard)
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         llmStatus = core.llmStatus()
@@ -1511,57 +1616,47 @@ fun FigmaAssistantScreen(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        Button(
-            enabled = !isRunningInference && activeCard != null,
-            onClick = {
-                val cardId = activeCard?.id ?: return@Button
-                errorMessage = null
-                infoBanner = null
-                proposal = null
-                isRunningInference = true
-                scope.launch {
-                    try {
-                        val result = withContext(Dispatchers.IO) {
-                            val nowTs = System.currentTimeMillis() / 1000L
-                            if (inputSource == AssistantInputSource.COMMAND) {
-                                if (core.llmStatus() is LlmStatus.Ready) {
-                                    core.proposeCommandWithLlmRu(cardId, inputText, TxOrigin.VOICE, nowTs)
-                                } else {
-                                    core.proposeCommandRu(cardId, inputText, TxOrigin.VOICE, nowTs)
-                                }
-                            } else {
-                                core.analyzeMessageWithLlmRu(
-                                    sourceCardId = cardId,
-                                    channel = inputSource.channelTag,
-                                    senderLabel = senderLabel,
-                                    messageText = inputText,
-                                    nowTs = nowTs
-                                )
-                            }
-                        }
-                        proposal = result
-                        llmStats = core.llmStats()
-                    } catch (e: Exception) {
-                        errorMessage = e.message ?: "Ошибка разбора команды"
-                    } finally {
-                        isRunningInference = false
-                    }
-                }
-            },
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF151515)),
-            shape = RoundedCornerShape(100.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(50.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (isRunningInference) {
-                CircularProgressIndicator(
-                    color = Color.White,
-                    modifier = Modifier.size(20.dp),
-                    strokeWidth = 2.dp
-                )
-            } else {
-                Text("Распознать и подготовить", color = Color.White)
+            Button(
+                enabled = !isRunningInference && activeCard != null,
+                onClick = { runAnalyze() },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF151515)),
+                shape = RoundedCornerShape(100.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(50.dp)
+            ) {
+                if (isRunningInference) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Text("Распознать", color = Color.White)
+                }
+            }
+            OutlinedButton(
+                enabled = !isRunningInference && activeCard != null,
+                onClick = {
+                    val speechIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
+                        putExtra(RecognizerIntent.EXTRA_PROMPT, "Узум, скинь папе 50 000 сум")
+                    }
+                    try {
+                        voiceCommandLauncher.launch(speechIntent)
+                    } catch (_: ActivityNotFoundException) {
+                        errorMessage = "Системный голосовой ввод недоступен на этом устройстве — введите текст или выберите сценарий."
+                    }
+                },
+                shape = RoundedCornerShape(100.dp),
+                modifier = Modifier.height(50.dp)
+            ) {
+                Text("🎤 Голос", color = Color(0xFF6536A5))
             }
         }
 
@@ -1609,6 +1704,26 @@ fun FigmaAssistantScreen(
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B5E20))
                             ) {
                                 Text("Оплатить ${Money.formatTiyinToUzs(tx.amountTiyin)}", color = Color.White)
+                            }
+                            if (!tx.requiresBiometric) {
+                                OutlinedButton(
+                                    onClick = {
+                                        voiceConfirmTarget = tx
+                                        voiceConfirmDraft = ""
+                                        val speechIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
+                                            putExtra(RecognizerIntent.EXTRA_PROMPT, "Скажите «Да, оплатить» или «Отмена»")
+                                        }
+                                        try {
+                                            voiceConfirmLauncher.launch(speechIntent)
+                                        } catch (_: ActivityNotFoundException) {
+                                            // Диалог голосового подтверждения откроется как fallback, если системный STT не установлен
+                                        }
+                                    }
+                                ) {
+                                    Text("🎤 Голосом", fontSize = 12.sp)
+                                }
                             }
                             OutlinedButton(
                                 onClick = {
@@ -1725,6 +1840,47 @@ fun FigmaAssistantScreen(
         errorMessage?.let { err ->
             Text(err, color = Color.Red, modifier = Modifier.padding(top = 8.dp))
         }
+    }
+
+    voiceConfirmTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { voiceConfirmTarget = null },
+            title = { Text("Голосовое подтверждение") },
+            text = {
+                Column {
+                    Text(
+                        "Перевод ${Money.formatTiyinToUzs(target.amountTiyin)} -> ${target.recipientDisplay}.\n" +
+                            "Введите или продиктуйте фразу подтверждения (например: «Да, оплатить»):",
+                        fontSize = 13.sp
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = voiceConfirmDraft,
+                        onValueChange = { voiceConfirmDraft = it },
+                        label = { Text("Фраза на русском") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val phrase = voiceConfirmDraft.trim()
+                        voiceConfirmTarget = null
+                        if (phrase.isNotEmpty()) {
+                            handleVoiceConfirmationPhrase(target, phrase)
+                        }
+                    }
+                ) {
+                    Text("Подтвердить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { voiceConfirmTarget = null }) {
+                    Text("Отмена")
+                }
+            }
+        )
     }
 }
 

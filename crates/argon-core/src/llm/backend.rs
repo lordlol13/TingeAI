@@ -8,9 +8,7 @@
 //! - Явный non-thinking prefill Qwen3 (`<think>\n\n</think>\n` + `/no_think`) + GBNF-грамматика JSON.
 
 use crate::error::CoreError;
-use crate::llm::{
-    gbnf_ru_tool_call_suffix_grammar, system_prompt_qwen3_ru, PROMPT_QWEN3_TOOL_VERSION,
-};
+use crate::llm::PROMPT_QWEN3_TOOL_VERSION;
 use crate::types::{LlmInfo, LlmParams, LlmRuntimeStats};
 
 #[derive(Debug, Clone)]
@@ -108,6 +106,7 @@ pub fn current_rss_bytes() -> u64 {
 #[cfg(feature = "llm")]
 mod native_impl {
     use super::*;
+    use crate::llm::{gbnf_ru_tool_call_suffix_grammar, system_prompt_qwen3_ru};
     use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
     use llama_cpp_2::context::LlamaContext;
     use llama_cpp_2::llama_backend::LlamaBackend;
@@ -225,8 +224,8 @@ mod native_impl {
                 .with_n_threads_batch(n_threads as i32)
                 .with_type_k(KvCacheType::F16)
                 .with_type_v(KvCacheType::F16)
-                // 1 = LLAMA_FLASH_ATTN_TYPE_ENABLED
-                .with_flash_attention_policy(1)
+                // 0 = LLAMA_FLASH_ATTN_TYPE_DISABLED: нативные SIMD dot-kernels CPU быстрее эмуляции FA для малых n_ctx.
+                .with_flash_attention_policy(0)
                 .with_no_perf(true);
 
             // SAFETY: `_model` размещён в `Box` с фиксированным адресом в куче, а `LoadedModelAndCtx::drop`
@@ -271,7 +270,7 @@ mod native_impl {
                 model_id: model_id.clone(),
                 model_size_bytes,
                 n_ctx,
-                kv_cache_type: "F16+FA".to_string(),
+                kv_cache_type: "F16".to_string(),
                 prefix_tokens_cached: prefix_tokens.len() as u32,
                 last_prompt_ms: 0,
                 last_gen_ms: 0,
@@ -390,7 +389,7 @@ mod native_impl {
                 model_id: self.model_id.clone(),
                 model_size_bytes: self.model_size_bytes,
                 n_ctx: self.n_ctx,
-                kv_cache_type: "F16+FA".to_string(),
+                kv_cache_type: "F16".to_string(),
                 prefix_tokens_cached: prefix_len as u32,
                 last_prompt_ms: prompt_ms,
                 last_gen_ms: gen_ms,
