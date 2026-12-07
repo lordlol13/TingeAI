@@ -46,3 +46,10 @@ cargo run --bin uniffi-bindgen generate --library target/aarch64-linux-android/r
 run_wallet_ui.bat
 ```
 Сервер запустится на `http://127.0.0.1:8787` поверх реального `ArgonCore` (SQLCipher в памяти).
+
+## Лицензия / License
+
+**Proprietary — All Rights Reserved.**
+
+Copyright © 2026 Azizkhon Zayniddinov and Murodxojaev Muzaffarxoja. Все права защищены.  
+Копирование, модификация, распространение и любое коммерческое или иное использование данного программного обеспечения без предварительного письменного разрешения правообладателей строго запрещены. Подробнее см. файл [LICENSE](./LICENSE).
