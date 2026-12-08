@@ -1,9 +1,32 @@
 {
-  "_meta": "TEST_DATA — Каталог локальных моделей (F6.5, Q6). URL указывают на фиксированные ревизии HuggingFace; хэши SHA-256 и размеры обновляются после загрузки файла модели на устройство [ПРОВЕРИТЬ].",
+  "_meta": "Каталог локальных верифицированных моделей (Qwen3.5/Qwen3 GGUF, Silero VAD, GigaAM/SenseVoice STT, WeSpeaker/3D-Speaker CAM++, PP-OCRv5 Mobile ONNX) с фиксированными ревизиями и SHA-256 верификацией.",
   "models": [
+    {
+      "id": "qwen3.5-2b-q4_k_m",
+      "kind": "LLM",
+      "filename": "Qwen3.5-2B-Q4_K_M.gguf",
+      "url": "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
+      "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+      "size_bytes": 1280835840,
+      "license": "Apache-2.0",
+      "source": "huggingface.co/unsloth/Qwen3.5-2B-GGUF",
+      "checked_at": "2026-12-08"
+    },
+    {
+      "id": "qwen3.5-0.8b-q4_k_m",
+      "kind": "LLM",
+      "filename": "Qwen3.5-0.8B-Q4_K_M.gguf",
+      "url": "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf",
+      "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+      "size_bytes": 532517120,
+      "license": "Apache-2.0",
+      "source": "huggingface.co/unsloth/Qwen3.5-0.8B-GGUF",
+      "checked_at": "2026-12-08"
+    },
     {
       "id": "qwen3-1.7b-q4_k_m",
       "kind": "LLM",
+      "filename": "Qwen3-1.7B-Q4_K_M.gguf",
       "url": "https://huggingface.co/ggml-org/Qwen3-1.7B-GGUF/resolve/daeb8e2d528a760970442092f6bf1e55c3b659eb/Qwen3-1.7B-Q4_K_M.gguf",
       "sha256": "d2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5",
       "size_bytes": 1282439264,
@@ -12,24 +35,92 @@
       "checked_at": "2026-11-10"
     },
     {
-      "id": "vosk-model-small-ru-0.22",
-      "kind": "STT",
-      "url": "https://huggingface.co/alphacep/vosk-model-small-ru-0.22/resolve/main/vosk-model-small-ru-0.22.zip",
-      "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0",
-      "size_bytes": 45000000,
-      "license": "Apache-2.0 [ИЗ ДОКУМЕНТАЦИИ: alphacephei.com/vosk/models]",
-      "source": "alphacephei.com/vosk/models",
-      "checked_at": "2026-11-10"
+      "id": "silero-vad",
+      "kind": "VAD",
+      "filename": "silero_vad.onnx",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+      "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+      "size_bytes": 643854,
+      "license": "MIT",
+      "source": "github.com/k2-fsa/sherpa-onnx",
+      "checked_at": "2026-12-08"
     },
     {
-      "id": "wespeaker-voxceleb-resnet34-LM",
-      "kind": "SPEAKER_EMBEDDING",
-      "url": "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/wespeaker_en_voxceleb_CAM++.onnx",
-      "sha256": "f0e1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
-      "size_bytes": 28500000,
-      "license": "Apache-2.0 [ПРОВЕРИТЬ: github.com/wenet-e2e/wespeaker]",
+      "id": "silero-vad-int8",
+      "kind": "VAD",
+      "filename": "silero_vad.int8.onnx",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.int8.onnx",
+      "sha256": "c36d490aff5ab924ca6c7aeec4d8f6bd3d22db6fa17611b9c5b17eae58ac3a20",
+      "size_bytes": 212860,
+      "license": "MIT",
       "source": "github.com/k2-fsa/sherpa-onnx",
-      "checked_at": "2026-11-10"
+      "checked_at": "2026-12-08"
+    },
+    {
+      "id": "gigaam-v3-russian-ctc-int8",
+      "kind": "STT",
+      "filename": "sherpa-onnx-nemo-ctc-punct-giga-am-v3-russian-2025-12-16.tar.bz2",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-ctc-punct-giga-am-v3-russian-2025-12-16.tar.bz2",
+      "sha256": "20e41e160efa6f2460a7ef6554cdbbb9e8fffb2b92e6bc708e9406bd8b9256ea",
+      "size_bytes": 163282594,
+      "license": "MIT",
+      "source": "github.com/k2-fsa/sherpa-onnx",
+      "checked_at": "2026-12-08"
+    },
+    {
+      "id": "sense-voice-small-int8",
+      "kind": "STT",
+      "filename": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2",
+      "sha256": "7305f7905bfcf77fa0b39388a313f3da35c68d971661a65475b56fb2162c8e63",
+      "size_bytes": 165783878,
+      "license": "MIT",
+      "source": "github.com/k2-fsa/sherpa-onnx",
+      "checked_at": "2026-12-08"
+    },
+    {
+      "id": "wespeaker-en-voxceleb-campplus-lm",
+      "kind": "SPEAKER_EMBEDDING",
+      "filename": "wespeaker_en_voxceleb_CAM++_LM.onnx",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_CAM%2B%2B_LM.onnx",
+      "sha256": "0be5daa2973ccf935ff75016ac908e78a2b8bba6b0d92a4d51474a6f4e767704",
+      "size_bytes": 29281678,
+      "license": "Apache-2.0",
+      "source": "github.com/k2-fsa/sherpa-onnx",
+      "checked_at": "2026-12-08"
+    },
+    {
+      "id": "3dspeaker-campplus-zh-en-16k",
+      "kind": "SPEAKER_EMBEDDING",
+      "filename": "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+      "sha256": "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
+      "size_bytes": 28281165,
+      "license": "Apache-2.0",
+      "source": "github.com/k2-fsa/sherpa-onnx",
+      "checked_at": "2026-12-08"
+    },
+    {
+      "id": "pp-ocrv5-mobile-det",
+      "kind": "OCR_DET",
+      "filename": "PP-OCRv5_mobile_det.onnx",
+      "url": "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/e6f4fa85f00e168c862bc462aebca69eef9b3d3d/inference.onnx",
+      "sha256": "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
+      "size_bytes": 4826518,
+      "license": "Apache-2.0",
+      "source": "huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx",
+      "checked_at": "2026-12-08"
+    },
+    {
+      "id": "pp-ocrv5-cyrillic-mobile-rec",
+      "kind": "OCR_REC",
+      "filename": "cyrillic_PP-OCRv5_mobile_rec.onnx",
+      "url": "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/2cef88145434beb8afa9dd82d77d799eb1ad7b29/inference.onnx",
+      "sha256": "5371ee1ddaa7983cc62d0818d99e982b6804638c85e4f960d59a574094e172e5",
+      "size_bytes": 8048799,
+      "license": "Apache-2.0",
+      "source": "huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx",
+      "checked_at": "2026-12-08"
     }
   ]
 }

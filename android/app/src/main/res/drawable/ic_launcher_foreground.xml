@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized vault card + AI sparkle mark -->
+    <path
+        android:fillColor="#26FFFFFF"
+        android:pathData="M28,36C28,31.6 31.6,28 36,28H72C76.4,28 80,31.6 80,36V72C80,76.4 76.4,80 72,80H36C31.6,80 28,76.4 28,72V36Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,32L58.2,49.8L76,54L58.2,58.2L54,76L49.8,58.2L32,54L49.8,49.8Z" />
+</vector>

@@ -17,7 +17,9 @@ pub fn verify_amount_in_text(amount_tiyin: i64, raw_text: &str) -> Result<(), Co
     }
 
     let extracted_uzs_amounts = extract_all_uzs_amounts_as_tiyin(raw_text);
-    if extracted_uzs_amounts.contains(&amount_tiyin) {
+    if extracted_uzs_amounts.contains(&amount_tiyin)
+        || crate::llm::extract_monetary_candidates_ru(raw_text).contains(&amount_tiyin)
+    {
         Ok(())
     } else {
         Err(CoreError::AmountVerificationFailed { amount_tiyin })
@@ -28,7 +30,7 @@ pub fn extract_all_uzs_amounts_as_tiyin(raw_text: &str) -> Vec<i64> {
     static NUM_RE: OnceLock<Regex> = OnceLock::new();
     let num_re = NUM_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(\d+(?:[ \u{00a0}]\d{3})*(?:[.,]\d+)?)\s*(тыс(?:яч[аиу]?)?|тыщ[аиу]?|к\b|млн|миллион(?:а|ов)?|лям(?:а|ов)?)?",
+            r"(?i)(\d+(?:[ \u{00a0}]\d{3})*(?:[.,]\d+)?)\s*(тыс(?:яч[аиу]?)?|тыщ[аиу]?|ming\b|минг\b|[кk]\b|млн|миллион(?:а|ов)?|million\b|mln\b|лям(?:а|ов)?|[мm]\b)?",
         )
         .expect("valid numeric amount regex")
     });
@@ -36,29 +38,42 @@ pub fn extract_all_uzs_amounts_as_tiyin(raw_text: &str) -> Vec<i64> {
     let mut results = Vec::new();
     let lower = raw_text.to_lowercase().replace('ё', "е");
 
-    // 1. Числовые записи с возможными множителями (тыс / тысяч / тыщ / к / млн / миллион / лям)
+    // 1. Числовые записи с возможными множителями (тыс / тыщ / к / k / ming / млн / миллион / лям / м / m / mln)
     for cap in num_re.captures_iter(&lower) {
         let raw_num = cap[1].replace([' ', '\u{00a0}'], "").replace(',', ".");
         if let Ok(val) = raw_num.parse::<f64>() {
             let mult = match cap.get(2).map(|m| m.as_str()) {
-                Some(m) if m.starts_with("тыс") || m.starts_with("тыщ") || m == "к" => 1_000.0,
+                Some(m)
+                    if m.starts_with("тыс")
+                        || m.starts_with("тыщ")
+                        || m == "к"
+                        || m == "k"
+                        || m == "ming"
+                        || m == "минг" =>
+                {
+                    1_000.0
+                }
                 Some(m)
                     if m.starts_with("млн")
                         || m.starts_with("миллион")
-                        || m.starts_with("лям") =>
+                        || m.starts_with("лям")
+                        || m == "м"
+                        || m == "m"
+                        || m == "mln"
+                        || m == "million" =>
                 {
                     1_000_000.0
                 }
                 _ => 1.0,
             };
-            let tiyin = (val * mult * 100.0).round() as i64;
-            if tiyin > 0 {
-                results.push(tiyin);
+            let tiyin_f = (val * mult * 100.0).round();
+            if tiyin_f.is_finite() && tiyin_f > 0.0 && tiyin_f <= 1_000_000_000_000_000.0 {
+                results.push(tiyin_f as i64);
             }
         }
     }
 
-    // 2. Словесные русские числительные («пятьдесят тысяч», «полтора миллиона», «сто двадцать тысяч»)
+    // 2. Словесные русские и узбекские числительные («пятьдесят тысяч», «полтора миллиона», «yarim million»)
     results.extend(parse_russian_word_amounts_to_tiyin(&lower));
     results.sort_unstable();
     results.dedup();
@@ -66,8 +81,13 @@ pub fn extract_all_uzs_amounts_as_tiyin(raw_text: &str) -> Vec<i64> {
 }
 
 fn parse_russian_word_amounts_to_tiyin(text_lower: &str) -> Vec<i64> {
-    let tokens: Vec<&str> = text_lower
-        .split(|c: char| !c.is_alphabetic())
+    let normalized = text_lower
+        .replace("o'n", "uz_ten")
+        .replace("o‘n", "uz_ten")
+        .replace("o’n", "uz_ten")
+        .replace(['\'', '‘', '’', '`'], "");
+    let tokens: Vec<&str> = normalized
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|s| !s.is_empty())
         .collect();
 
@@ -75,85 +95,140 @@ fn parse_russian_word_amounts_to_tiyin(text_lower: &str) -> Vec<i64> {
     let mut current_group: f64 = 0.0;
     let mut total_uzs: f64 = 0.0;
     let mut in_number = false;
+    let mut pending_half = false;
 
-    let flush = |total: &mut f64, group: &mut f64, in_num: &mut bool, out: &mut Vec<i64>| {
+    let flush = |total: &mut f64,
+                 group: &mut f64,
+                 in_num: &mut bool,
+                 half: &mut bool,
+                 out: &mut Vec<i64>| {
         if *in_num {
             let sum_uzs = *total + *group;
-            if sum_uzs > 0.0 {
-                out.push((sum_uzs * 100.0).round() as i64);
+            let tiyin_f = (sum_uzs * 100.0).round();
+            if tiyin_f.is_finite() && tiyin_f > 0.0 && tiyin_f <= 1_000_000_000_000_000.0 {
+                out.push(tiyin_f as i64);
             }
             *total = 0.0;
             *group = 0.0;
             *in_num = false;
         }
+        *half = false;
     };
 
     for token in tokens {
         match token {
+            "пол" => {
+                pending_half = true;
+            }
             "полтора" | "полторы" => {
+                pending_half = false;
                 current_group += 1.5;
                 in_number = true;
             }
-            "полмиллиона" => {
+            "yarim" | "ярим" => {
+                pending_half = false;
+                current_group += 0.5;
+                in_number = true;
+            }
+            "полмиллиона" | "полляма" => {
+                pending_half = false;
                 total_uzs += 500_000.0;
                 in_number = true;
             }
             "полтысячи" => {
+                pending_half = false;
                 total_uzs += 500.0;
                 in_number = true;
             }
             "тысяча" | "тысячу" | "тыща" | "тыщу" => {
-                let base = if current_group == 0.0 { 1.0 } else { current_group };
+                let base = if pending_half {
+                    0.5
+                } else if current_group == 0.0 {
+                    1.0
+                } else {
+                    current_group
+                };
+                pending_half = false;
                 total_uzs += base * 1_000.0;
                 current_group = 0.0;
                 in_number = true;
             }
-            "тысячи" | "тысяч" | "тыс" | "тыщ" | "тыщи" => {
-                if current_group > 0.0 {
+            "тысячи" | "тысяч" | "тыс" | "тыщ" | "тыщи" | "ming" | "минг" => {
+                if pending_half {
+                    pending_half = false;
+                    total_uzs += 500.0;
+                    current_group = 0.0;
+                    in_number = true;
+                } else if current_group > 0.0 {
                     total_uzs += current_group * 1_000.0;
                     current_group = 0.0;
                     in_number = true;
                 }
             }
-            "миллион" | "лям" => {
-                let base = if current_group == 0.0 { 1.0 } else { current_group };
+            "миллион" | "лям" | "million" | "mln" => {
+                let base = if pending_half {
+                    0.5
+                } else if current_group == 0.0 {
+                    1.0
+                } else {
+                    current_group
+                };
+                pending_half = false;
                 total_uzs += base * 1_000_000.0;
                 current_group = 0.0;
                 in_number = true;
             }
             "миллиона" | "миллионов" | "млн" | "ляма" | "лямов" => {
-                if current_group > 0.0 {
+                if pending_half {
+                    pending_half = false;
+                    total_uzs += 500_000.0;
+                    current_group = 0.0;
+                    in_number = true;
+                } else if current_group > 0.0 {
                     total_uzs += current_group * 1_000_000.0;
                     current_group = 0.0;
                     in_number = true;
                 }
             }
             w => {
+                pending_half = false;
                 if let Some(val) = russian_word_to_number(w) {
                     current_group += val as f64;
                     in_number = true;
                 } else {
-                    flush(&mut total_uzs, &mut current_group, &mut in_number, &mut found);
+                    flush(
+                        &mut total_uzs,
+                        &mut current_group,
+                        &mut in_number,
+                        &mut pending_half,
+                        &mut found,
+                    );
                 }
             }
         }
     }
-    flush(&mut total_uzs, &mut current_group, &mut in_number, &mut found);
+    flush(
+        &mut total_uzs,
+        &mut current_group,
+        &mut in_number,
+        &mut pending_half,
+        &mut found,
+    );
     found
 }
 
 fn russian_word_to_number(word: &str) -> Option<i64> {
     match word {
-        "один" | "одна" | "одно" | "одной" | "одну" => Some(1),
-        "два" | "две" | "двух" => Some(2),
-        "три" | "трех" => Some(3),
-        "четыре" | "четырех" => Some(4),
-        "пять" | "пяти" => Some(5),
-        "шесть" | "шести" => Some(6),
-        "семь" | "семи" => Some(7),
-        "восемь" | "восьми" => Some(8),
-        "девять" | "девяти" => Some(9),
-        "десять" | "десяти" => Some(10),
+        "один" | "одна" | "одно" | "одной" | "одну" | "bir" | "бир" => Some(1),
+        "два" | "две" | "двух" | "ikki" | "икки" => Some(2),
+        "три" | "трех" | "uch" | "уч" => Some(3),
+        "четыре" | "четырех" | "tort" | "турт" => Some(4),
+        "пять" | "пяти" | "besh" | "беш" => Some(5),
+        "шесть" | "шести" | "olti" | "олти" => Some(6),
+        "семь" | "семи" | "yetti" | "етти" => Some(7),
+        "восемь" | "восьми" | "sakkiz" | "саккиз" => Some(8),
+        "девять" | "девяти" | "toqqiz" | "туккиз" => Some(9),
+        "десять" | "десяти" | "uz_ten" | "ун" => Some(10),
         "одиннадцать" => Some(11),
         "двенадцать" => Some(12),
         "тринадцать" => Some(13),
@@ -163,15 +238,15 @@ fn russian_word_to_number(word: &str) -> Option<i64> {
         "семнадцать" => Some(17),
         "восемнадцать" => Some(18),
         "девятнадцать" => Some(19),
-        "двадцать" | "двадцати" => Some(20),
-        "тридцать" | "тридцати" => Some(30),
-        "сорок" | "сорока" => Some(40),
-        "пятьдесят" | "пятидесяти" => Some(50),
-        "шестьдесят" | "шестидесяти" => Some(60),
-        "семьдесят" | "семидесяти" => Some(70),
-        "восемьдесят" | "восьмидесяти" => Some(80),
-        "девяносто" | "девяноста" => Some(90),
-        "сто" | "ста" => Some(100),
+        "двадцать" | "двадцати" | "yigirma" | "йигирма" => Some(20),
+        "тридцать" | "тридцати" | "ottiz" | "уттиз" => Some(30),
+        "сорок" | "сорока" | "qirq" | "кирк" => Some(40),
+        "пятьдесят" | "пятидесяти" | "ellik" | "эллик" => Some(50),
+        "шестьдесят" | "шестидесяти" | "oltmish" | "олтмиш" => Some(60),
+        "семьдесят" | "семидесяти" | "yetmish" | "етмиш" => Some(70),
+        "восемьдесят" | "восьмидесяти" | "sakson" | "саксон" => Some(80),
+        "девяносто" | "девяноста" | "toqson" | "туксон" => Some(90),
+        "сто" | "ста" | "yuz" | "юз" => Some(100),
         "двести" | "двухсот" => Some(200),
         "триста" | "трехсот" => Some(300),
         "четыреста" | "четырехсот" => Some(400),
@@ -187,7 +262,8 @@ fn russian_word_to_number(word: &str) -> Option<i64> {
 pub fn classify_merchant_ru(merchant: &str, rules: &NotificationRulesConfig) -> String {
     let lower = merchant.to_lowercase().replace('ё', "е");
     for kw in &rules.merchant_category_keywords {
-        if lower.contains(&kw.keyword_ru.to_lowercase()) {
+        let kw_norm = kw.keyword_ru.to_lowercase().replace('ё', "е");
+        if lower.contains(&kw_norm) {
             return kw.category.clone();
         }
     }
@@ -393,7 +469,8 @@ fn ingest_text_internal(
             let category = classify_merchant_ru(merchant, rules);
             let tx_id = Uuid::new_v4().to_string();
 
-            conn.execute(
+            let db_tx = conn.unchecked_transaction()?;
+            db_tx.execute(
                 "INSERT INTO transactions (
                     id, card_id, card_last4, direction, amount_tiyin, currency,
                     category, merchant_or_recipient, source_channel, raw_hash, raw_source_masked, status, occurred_at
@@ -413,13 +490,14 @@ fn ingest_text_internal(
             )?;
 
             record_ingest_event(
-                conn,
+                &db_tx,
                 source_channel,
                 source_package,
                 &raw_hash,
                 "RECORDED_EXPENSE",
                 timestamp,
             )?;
+            db_tx.commit()?;
 
             return Ok(IngestOutcome::RecordedExpense {
                 transaction_id: tx_id,
@@ -448,11 +526,14 @@ fn ingest_text_internal(
             };
             verify_amount_in_text(amount_tiyin, raw_text)?;
 
+            let merchant_masked = mask_balance_in_text(&mask_pan_in_text(merchant));
+            let merchant_scope = merchant_masked.to_lowercase();
+
             // Проверяем, не подавлен ли триггер пользователем («Не предлагать такое»)
             let suppressed: i64 = conn.query_row(
                 "SELECT count(*) FROM suppressed_triggers
                  WHERE trigger_kind = 'NEW_BILL_DETECTED' AND trigger_scope = ?1",
-                params![merchant.to_lowercase()],
+                params![merchant_scope],
                 |r| r.get(0),
             )?;
             if suppressed > 0 {
@@ -468,22 +549,23 @@ fn ingest_text_internal(
             }
 
             let chat_id = Uuid::new_v4().to_string();
-            let body_text = format_new_bill_detected_ru(merchant, amount_tiyin);
+            let body_text = format_new_bill_detected_ru(&merchant_masked, amount_tiyin);
             let payload_json = serde_json::json!({
-                "merchant": merchant,
+                "merchant": merchant_masked,
                 "amount_tiyin": amount_tiyin,
                 "category": bill_pat.default_category
             })
             .to_string();
 
-            conn.execute(
+            let db_tx = conn.unchecked_transaction()?;
+            db_tx.execute(
                 "INSERT INTO chat_items (
                     id, role, trigger_kind, trigger_ref_id, trigger_scope,
                     body_text, structured_payload_json, status, remind_at, pending_tx_id, created_at
                 ) VALUES (?1, 'ASSISTANT_SUGGESTION', 'NEW_BILL_DETECTED', NULL, ?2, ?3, ?4, 'ACTIVE', NULL, NULL, ?5)",
                 params![
                     chat_id,
-                    merchant.to_lowercase(),
+                    merchant_scope,
                     body_text,
                     payload_json,
                     timestamp
@@ -491,17 +573,18 @@ fn ingest_text_internal(
             )?;
 
             record_ingest_event(
-                conn,
+                &db_tx,
                 source_channel,
                 source_package,
                 &raw_hash,
                 "DETECTED_INCOMING_BILL",
                 timestamp,
             )?;
+            db_tx.commit()?;
 
             return Ok(IngestOutcome::DetectedIncomingBill {
                 chat_item_id: chat_id,
-                merchant: merchant.to_string(),
+                merchant: merchant_masked,
                 amount_tiyin,
             });
         }
@@ -516,4 +599,77 @@ fn ingest_text_internal(
         timestamp,
     )?;
     Ok(IngestOutcome::UnmatchedNotification)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfigs, IncomingBillPatternConfig, MerchantCategoryKeyword};
+    use crate::storage::EncryptedStorage;
+
+    #[test]
+    fn incoming_bill_masks_pan_and_classify_normalizes_yo() {
+        let mut cfg = AppConfigs::from_json_strs(
+            include_str!("../../../config/test_card_bins.json"),
+            include_str!("../../../config/test_notification_rules.json"),
+            include_str!("../../../config/test_engine_limits.json"),
+        )
+        .unwrap();
+        cfg.notifications
+            .merchant_category_keywords
+            .push(MerchantCategoryKeyword {
+                keyword_ru: "ёлка".to_string(),
+                category: "GROCERIES".to_string(),
+            });
+        cfg.notifications
+            .incoming_bill_patterns
+            .push(IncomingBillPatternConfig {
+                id: "custom_bill_with_pan".to_string(),
+                regex: r"(?i)квитанция\s+(.+?)\s+к\s+оплате\s+([0-9][0-9\s.,]*)\s*сум".to_string(),
+                merchant_group: 1,
+                amount_group: 2,
+                default_category: "UTILITIES".to_string(),
+                compiled_regex: None,
+            });
+        cfg.notifications.compile_regexes().unwrap();
+
+        assert_eq!(
+            classify_merchant_ru("Елка Маркет", &cfg.notifications),
+            "GROCERIES"
+        );
+
+        let db =
+            EncryptedStorage::open(":memory:", b"0123456789abcdef0123456789abcdef").unwrap();
+        let outcome = ingest_notification(
+            db.conn(),
+            &cfg.notifications,
+            cfg.limits.dedup_window_secs,
+            "uz.uzumbank.mobile",
+            "Квитанция Газ карта 8600 4912 3456 7890 к оплате 85 000 сум",
+            1_735_000_000,
+        )
+        .unwrap();
+
+        let IngestOutcome::DetectedIncomingBill {
+            chat_item_id,
+            merchant,
+            amount_tiyin,
+        } = outcome
+        else {
+            panic!("Expected DetectedIncomingBill, got {outcome:?}");
+        };
+        assert_eq!(amount_tiyin, 8_500_000);
+        assert!(!merchant.contains("4912 3456"));
+        assert!(merchant.contains("8600 **** **** 7890"));
+
+        let stored_body: String = db
+            .conn()
+            .query_row(
+                "SELECT body_text FROM chat_items WHERE id = ?1",
+                params![chat_item_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!stored_body.contains("4912 3456"));
+    }
 }

@@ -57,7 +57,7 @@ pub fn inspect_card_input(raw_input: &str, config: &CardBinsConfig) -> CardInspe
         }
     }
 
-    let is_length_complete = digits.len() == 16;
+    let is_length_complete = (13..=19).contains(&digits.len());
     let is_luhn_valid = is_length_complete && validate_luhn(&digits);
 
     let (pan_masked_preview, card_last4) = if digits.len() >= 12 {
@@ -94,6 +94,10 @@ pub fn add_user_card(
     is_default: bool,
     now_ts: i64,
 ) -> Result<Card, CoreError> {
+    if initial_balance_tiyin < 0 {
+        return Err(CoreError::InvalidAmount);
+    }
+
     let inspection = inspect_card_input(raw_pan_input, bins_cfg);
     if !inspection.is_luhn_valid {
         return Err(CoreError::InvalidCardNumber);
@@ -102,11 +106,17 @@ pub fn add_user_card(
     let card_last4 = inspection.card_last4.ok_or(CoreError::InvalidCardNumber)?;
     let card_id = Uuid::new_v4().to_string();
 
-    if is_default {
-        conn.execute("UPDATE cards SET is_default = 0", [])?;
-    }
+    let tx = conn.unchecked_transaction()?;
+    let effective_default = if is_default {
+        tx.execute("UPDATE cards SET is_default = 0", [])?;
+        true
+    } else {
+        let existing_count: i64 =
+            tx.query_row("SELECT COUNT(1) FROM cards", [], |r| r.get(0))?;
+        existing_count == 0
+    };
 
-    conn.execute(
+    tx.execute(
         "INSERT INTO cards (id, pan_masked, card_last4, network, issuer_name, balance_tiyin, is_default, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
@@ -116,10 +126,11 @@ pub fn add_user_card(
             inspection.network.as_str(),
             inspection.issuer_name,
             initial_balance_tiyin,
-            i32::from(is_default),
+            i32::from(effective_default),
             now_ts
         ],
     )?;
+    tx.commit()?;
 
     Ok(Card {
         id: card_id,
@@ -128,7 +139,7 @@ pub fn add_user_card(
         network: inspection.network,
         issuer_name: inspection.issuer_name,
         balance_tiyin: initial_balance_tiyin,
-        is_default,
+        is_default: effective_default,
     })
 }
 
@@ -154,7 +165,8 @@ pub fn list_user_cards(conn: &Connection) -> Result<Vec<Card>, CoreError> {
 
 /// Устанавливает выбранную карту как активную (по умолчанию) в кошельке и возвращает обновлённую запись карты.
 pub fn set_default_card(conn: &Connection, card_id: &str) -> Result<Card, CoreError> {
-    let exists: i64 = conn.query_row(
+    let tx = conn.unchecked_transaction()?;
+    let exists: i64 = tx.query_row(
         "SELECT count(*) FROM cards WHERE id = ?1",
         params![card_id],
         |r| r.get(0),
@@ -165,13 +177,13 @@ pub fn set_default_card(conn: &Connection, card_id: &str) -> Result<Card, CoreEr
         });
     }
 
-    conn.execute("UPDATE cards SET is_default = 0", [])?;
-    conn.execute(
+    tx.execute("UPDATE cards SET is_default = 0", [])?;
+    tx.execute(
         "UPDATE cards SET is_default = 1 WHERE id = ?1",
         params![card_id],
     )?;
 
-    conn.query_row(
+    let updated = tx.query_row(
         "SELECT id, pan_masked, card_last4, network, issuer_name, balance_tiyin, is_default
          FROM cards WHERE id = ?1",
         params![card_id],
@@ -186,8 +198,9 @@ pub fn set_default_card(conn: &Connection, card_id: &str) -> Result<Card, CoreEr
                 is_default: r.get::<_, i32>(6)? != 0,
             })
         },
-    )
-    .map_err(Into::into)
+    )?;
+    tx.commit()?;
+    Ok(updated)
 }
 
 /// Возвращает суммарный баланс по всем картам пользователя в тийинах (`i64`).
@@ -200,17 +213,53 @@ pub fn get_total_balance_tiyin(conn: &Connection) -> Result<i64, CoreError> {
     Ok(total)
 }
 
-/// Удаляет карту пользователя по `card_id` (§2.5).
+/// Удаляет карту пользователя по `card_id` (§2.5), отвязывая связанные ссылки
+/// (`chat_items.pending_tx_id`, `transactions.card_id`, `pending_transactions`),
+/// сохраняя журнал исполненных `transactions` и инвариант карты по умолчанию.
 pub fn delete_user_card(conn: &Connection, card_id: &str) -> Result<(), CoreError> {
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE chat_items
+         SET pending_tx_id = NULL
+         WHERE pending_tx_id IN (
+             SELECT id FROM pending_transactions WHERE source_card_id = ?1
+         )",
+        params![card_id],
+    )?;
+    #[cfg(feature = "experimental")]
+    tx.execute(
+        "UPDATE scanned_bills
+         SET pending_tx_id = NULL
+         WHERE pending_tx_id IN (
+             SELECT id FROM pending_transactions WHERE source_card_id = ?1
+         )",
+        params![card_id],
+    )?;
+    tx.execute(
         "UPDATE transactions SET card_id = NULL WHERE card_id = ?1",
         params![card_id],
     )?;
-    conn.execute(
-        "DELETE FROM pending_transactions WHERE source_card_id = ?1 AND status != 'EXECUTED'",
+    tx.execute(
+        "DELETE FROM pending_transactions WHERE source_card_id = ?1",
         params![card_id],
     )?;
-    conn.execute("DELETE FROM cards WHERE id = ?1", params![card_id])?;
+    tx.execute("DELETE FROM cards WHERE id = ?1", params![card_id])?;
+
+    let remaining: i64 = tx.query_row("SELECT COUNT(1) FROM cards", [], |r| r.get(0))?;
+    if remaining > 0 {
+        let default_count: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM cards WHERE is_default = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        if default_count == 0 {
+            tx.execute(
+                "UPDATE cards SET is_default = 1 WHERE id = (SELECT id FROM cards ORDER BY created_at ASC, id ASC LIMIT 1)",
+                [],
+            )?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -219,7 +268,7 @@ pub fn delete_user_card(conn: &Connection, card_id: &str) -> Result<(), CoreErro
 pub fn mask_pan_in_text(raw: &str) -> String {
     static PAN_RE: OnceLock<Regex> = OnceLock::new();
     let re = PAN_RE.get_or_init(|| {
-        Regex::new(r"\b(?:\d[ -]*?){13,19}\b").expect("Valid static PAN regex")
+        Regex::new(r"\d(?:[ -]*\d){12,}").expect("Valid static PAN regex")
     });
 
     re.replace_all(raw, |caps: &regex::Captures| {

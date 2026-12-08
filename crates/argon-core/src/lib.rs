@@ -1,5 +1,6 @@
 #![allow(linker_messages)]
 
+pub mod a2ui;
 pub mod ai_engine;
 pub mod analytics;
 #[cfg(feature = "experimental")]
@@ -7,6 +8,8 @@ pub mod bills_vision;
 pub mod card;
 pub mod chat_engine;
 pub mod chat_templates;
+#[cfg(not(target_os = "android"))]
+pub mod coarena;
 pub mod config;
 pub mod contacts;
 pub mod ecdsa_p256;
@@ -15,6 +18,7 @@ pub mod error;
 pub mod investments;
 pub mod llm;
 pub mod parser;
+pub mod payment_rail;
 pub mod privacy;
 pub mod rails;
 #[cfg(feature = "experimental")]
@@ -32,18 +36,23 @@ use crate::llm::{
     build_prompt_v2_ru, gbnf_ru_intent_v2_grammar, gbnf_ru_tool_call_grammar,
     verify_rephrased_chat_numbers,
 };
-use crate::rails::MockLedgerRail;
+use crate::payment_rail::{
+    build_external_payment_handoff, supported_uzbek_banks, MockLedgerRail, PaymentRail,
+};
 use crate::speaker::SpeakerEnrollmentBuffer;
 use crate::storage::{EncryptedStorage, CURRENT_SCHEMA_VERSION};
 use crate::types::{
     AuthProof, Card, CardInspectionResult, CategorySpendSummary, ChatActionOutcome, ChatCardAction,
-    ChatItem, CommandExecutionOutcome, CommandProposal, ContactRecord, CoreInfo, IngestOutcome,
-    LlmInfo, LlmParams, LlmRuntimeStats, LlmStatus, ModelKind, ModelRecord, NetworkEvent,
-    ParsedCommandIntent, PendingTransaction, RecurringBill, SpeakerDecision,
-    SpeakerEnrollmentState, SpeakerProfileInfo, TransactionReceipt, TransactionRecord, TxOrigin,
-    VoiceConfirmationDecision,
+    ChatItem, CommandExecutionOutcome, CommandProposal, ConfirmTransferOutcome, ContactRecord,
+    CoreInfo, ExternalPaymentHandoffPayload, HandoffInstruction, IngestOutcome, LlmInfo, LlmParams,
+    LlmRuntimeStats, LlmStatus, ModelKind, ModelRecord, NetworkEvent, ParseTier,
+    ParsedCommandIntent, PaymentRailKind, PendingTransaction, RailMode, ReconcileResult,
+    RecurringBill, SpeakerDecision, SpeakerEnrollmentState, SpeakerProfileInfo,
+    TransactionReceipt, TransactionRecord, TxOrigin, UzbekBankApp, VoiceConfirmationDecision,
+    WalletSnapshot,
 };
-use std::sync::{Mutex, MutexGuard};
+use secrecy::SecretSlice;
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 /// Внешний callback-интерфейс для локальной LLM (запасной путь UniFFI / FakeLlm, §2.5, F6.1).
 #[uniffi::export(callback_interface)]
@@ -51,22 +60,11 @@ pub trait ForeignLlm: Send + Sync {
     fn infer(&self, prompt: String, gbnf: String, max_tokens: u32) -> Result<String, CoreError>;
 }
 
+#[derive(Default)]
 struct LlmRuntimeHolder {
-    status: LlmStatus,
     params: Option<LlmParams>,
     foreign_backend: Option<Box<dyn ForeignLlm>>,
     native_backend: Option<LlamaCppRuntime>,
-}
-
-impl Default for LlmRuntimeHolder {
-    fn default() -> Self {
-        Self {
-            status: LlmStatus::NotLoaded,
-            params: None,
-            foreign_backend: None,
-            native_backend: None,
-        }
-    }
 }
 
 /// Потокобезопасный фасад UniFFI (proc-macro, без `.udl`) для вызова MVP-ядра Argon из Kotlin (Android).
@@ -74,9 +72,11 @@ impl Default for LlmRuntimeHolder {
 pub struct ArgonCore {
     storage: Mutex<EncryptedStorage>,
     speaker_state: Mutex<SpeakerEnrollmentBuffer>,
-    llm_state: Mutex<LlmRuntimeHolder>,
+    llm_execution: Mutex<LlmRuntimeHolder>,
+    llm_status: RwLock<LlmStatus>,
+    llm_stats: RwLock<Option<LlmRuntimeStats>>,
     configs: AppConfigs,
-    rail: MockLedgerRail,
+    rail: Box<dyn PaymentRail>,
 }
 
 pub type ArgonEngine = ArgonCore;
@@ -97,32 +97,49 @@ impl ArgonCore {
             })
     }
 
-    fn llm_holder(&self) -> Result<MutexGuard<'_, LlmRuntimeHolder>, CoreError> {
-        self.llm_state.lock().map_err(|_| CoreError::StorageError {
+    fn llm_execution(&self) -> Result<MutexGuard<'_, LlmRuntimeHolder>, CoreError> {
+        self.llm_execution.lock().map_err(|_| CoreError::StorageError {
             reason: "Poisoned llm mutex".to_string(),
         })
+    }
+
+    fn set_llm_status(&self, status: LlmStatus) {
+        if let Ok(mut guard) = self.llm_status.write() {
+            *guard = status;
+        }
+    }
+
+    fn set_llm_stats(&self, stats: Option<LlmRuntimeStats>) {
+        if let Ok(mut guard) = self.llm_stats.write() {
+            *guard = stats;
+        }
     }
 
     fn infer_tier1_with_loaded_llm(
         &self,
         raw_text_ru: &str,
     ) -> Result<Option<(String, String, u32)>, CoreError> {
-        let mut holder = self.llm_holder()?;
+        let mut holder = self.llm_execution()?;
         let max_tokens = holder.params.as_ref().map(|p| p.max_tokens);
         if let Some(ref mut native) = holder.native_backend {
             let model_id = native.model_id().to_string();
-            return match native.infer_tool_call(raw_text_ru, max_tokens) {
-                Ok(out) => Ok(Some((model_id, out.raw_text, out.total_ms.max(1)))),
+            let res = match native.infer_tool_call(raw_text_ru, max_tokens) {
+                Ok(out) => {
+                    self.set_llm_stats(Some(native.stats()));
+                    Ok(Some((model_id, out.raw_text, out.total_ms.max(1))))
+                }
                 Err(_) => Ok(None),
             };
+            return res;
         }
+        let current_status = self.llm_status();
         if let (LlmStatus::Ready { model_id }, Some(backend)) =
-            (&holder.status, &holder.foreign_backend)
+            (current_status, &holder.foreign_backend)
         {
             let prompt = build_prompt_v2_ru(raw_text_ru);
             let gbnf = gbnf_ru_intent_v2_grammar().to_string();
             return match backend.infer(prompt, gbnf, max_tokens.unwrap_or(96)) {
-                Ok(raw_json) => Ok(Some((model_id.clone(), raw_json, 120))),
+                Ok(raw_json) => Ok(Some((model_id, raw_json, 120))),
                 Err(_) => Ok(None),
             };
         }
@@ -141,15 +158,18 @@ impl ArgonCore {
         limits_json: String,
     ) -> Result<Self, CoreError> {
         let configs = AppConfigs::from_json_strs(&bins_json, &notifications_json, &limits_json)?;
-        let storage = EncryptedStorage::open(&db_path, &encryption_key)?;
-        let rail = MockLedgerRail::with_failure_every_n(
+        let secret_key = SecretSlice::from(encryption_key);
+        let storage = EncryptedStorage::open_secret(&db_path, secret_key)?;
+        let rail: Box<dyn PaymentRail> = Box::new(MockLedgerRail::with_failure_every_n(
             configs.limits.mock_rail_latency_ms,
             configs.limits.mock_rail_failure_every_n,
-        );
+        ));
         Ok(Self {
             storage: Mutex::new(storage),
             speaker_state: Mutex::new(SpeakerEnrollmentBuffer::new()),
-            llm_state: Mutex::new(LlmRuntimeHolder::default()),
+            llm_execution: Mutex::new(LlmRuntimeHolder::default()),
+            llm_status: RwLock::new(LlmStatus::NotLoaded),
+            llm_stats: RwLock::new(None),
             configs,
             rail,
         })
@@ -176,7 +196,9 @@ impl ArgonCore {
         privacy::wipe_all_data(guard.conn())?;
         if let Ok(mut spk) = self.speaker_buf() {
             spk.clear_enrollment();
+            spk.invalidate_profile_cache();
             spk.last_decision = None;
+            spk.last_verified_at = None;
         }
         Ok(())
     }
@@ -223,6 +245,33 @@ impl ArgonCore {
     pub fn get_total_balance_tiyin(&self) -> Result<i64, CoreError> {
         let guard = self.db()?;
         card::get_total_balance_tiyin(guard.conn())
+    }
+
+    pub fn get_wallet_snapshot(&self) -> Result<WalletSnapshot, CoreError> {
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let guard = self.db()?;
+        let cards = card::list_user_cards(guard.conn())?;
+        let total_balance_tiyin: i64 = cards
+            .iter()
+            .map(|c| c.balance_tiyin)
+            .fold(0i64, i64::saturating_add);
+        let contacts = contacts::list_contacts(guard.conn())?;
+        let transactions = analytics::list_recent_transactions(guard.conn(), 100)?;
+        let recurring_bills = chat_engine::list_recurring_bills(guard.conn())?;
+        let chat_feed = chat_engine::get_active_chat_feed(guard.conn(), now_ts)?;
+        let active_chat_count = u32::try_from(chat_feed.len()).unwrap_or(u32::MAX);
+        Ok(WalletSnapshot {
+            cards,
+            total_balance_tiyin,
+            contacts,
+            transactions,
+            recurring_bills,
+            chat_feed,
+            active_chat_count,
+        })
     }
 
     // --- 2. Контакты и русские алиасы ---
@@ -371,25 +420,166 @@ impl ArgonCore {
         tx_pipeline::register_confirmation_public_key(guard.conn(), &public_key_der)
     }
 
+    pub fn register_biometric_confirmation_pubkey_hex(
+        &self,
+        pubkey_der_hex: String,
+    ) -> Result<(), CoreError> {
+        let guard = self.db()?;
+        tx_pipeline::register_biometric_confirmation_pubkey_hex(guard.conn(), &pubkey_der_hex)
+    }
+
     pub fn confirm_and_execute_tx(
         &self,
         pending_tx_id: String,
         auth_proof: AuthProof,
         now_ts: i64,
     ) -> Result<TransactionReceipt, CoreError> {
+        let prepared = {
+            let mut guard = self.db()?;
+            if matches!(auth_proof, AuthProof::VoiceConfirmed { .. }) {
+                let spk = self.speaker_buf()?;
+                speaker::enforce_speaker_policy_for_voice(guard.conn(), &spk)?;
+            }
+            tx_pipeline::prepare_and_reserve_tx(
+                guard.conn_mut(),
+                &self.configs.limits,
+                &pending_tx_id,
+                auth_proof,
+                now_ts,
+            )?
+        };
+
+        let rail_result = self.rail.execute_transfer(
+            &prepared.row.id,
+            &prepared.row.source_card_id,
+            &prepared.row.recipient_token,
+            prepared.row.amount_tiyin,
+        );
+
+        let mut guard = self.db()?;
+        tx_pipeline::finalize_or_rollback_tx(guard.conn_mut(), prepared, rail_result, now_ts)
+    }
+
+    pub fn prepare_external_handoff(
+        &self,
+        pending_tx_id: String,
+        rail: PaymentRailKind,
+        auth_proof: AuthProof,
+        now_ts: i64,
+    ) -> Result<ExternalPaymentHandoffPayload, CoreError> {
         let mut guard = self.db()?;
         if matches!(auth_proof, AuthProof::VoiceConfirmed { .. }) {
             let spk = self.speaker_buf()?;
             speaker::enforce_speaker_policy_for_voice(guard.conn(), &spk)?;
         }
-        tx_pipeline::confirm_and_execute_tx(
+        tx_pipeline::prepare_external_handoff(
             guard.conn_mut(),
             &self.configs.limits,
-            &self.rail,
+            rail,
             &pending_tx_id,
             auth_proof,
             now_ts,
         )
+    }
+
+    pub fn build_external_payment_handoff(
+        &self,
+        rail: PaymentRailKind,
+        confirmed_tx: PendingTransaction,
+    ) -> Result<ExternalPaymentHandoffPayload, CoreError> {
+        build_external_payment_handoff(rail, &confirmed_tx)
+    }
+
+    pub fn active_payment_rail_kind(&self) -> PaymentRailKind {
+        self.rail.kind()
+    }
+
+    pub fn get_rail_mode(&self) -> Result<RailMode, CoreError> {
+        let guard = self.db()?;
+        tx_pipeline::get_rail_mode(guard.conn())
+    }
+
+    pub fn set_rail_mode(&self, mode: RailMode) -> Result<(), CoreError> {
+        let guard = self.db()?;
+        tx_pipeline::set_rail_mode(guard.conn(), mode)
+    }
+
+    pub fn supported_uzbek_banks(&self) -> Vec<UzbekBankApp> {
+        supported_uzbek_banks()
+    }
+
+    pub fn confirm_and_handoff_tx(
+        &self,
+        pending_tx_id: String,
+        target_bank: Option<String>,
+        auth_proof: AuthProof,
+        now_ms: i64,
+    ) -> Result<HandoffInstruction, CoreError> {
+        let mut guard = self.db()?;
+        if matches!(auth_proof, AuthProof::VoiceConfirmed { .. }) {
+            let spk = self.speaker_buf()?;
+            speaker::enforce_speaker_policy_for_voice(guard.conn(), &spk)?;
+        }
+        tx_pipeline::confirm_and_handoff_tx(
+            guard.conn_mut(),
+            &self.configs.limits,
+            &pending_tx_id,
+            target_bank.as_deref(),
+            auth_proof,
+            now_ms,
+        )
+    }
+
+    pub fn confirm_transfer(
+        &self,
+        pending_tx_id: String,
+        target_bank: Option<String>,
+        auth_proof: AuthProof,
+        now_ms: i64,
+    ) -> Result<ConfirmTransferOutcome, CoreError> {
+        match self.get_rail_mode()? {
+            RailMode::Demo => {
+                let receipt =
+                    self.confirm_and_execute_tx(pending_tx_id, auth_proof, now_ms / 1000)?;
+                Ok(ConfirmTransferOutcome::DemoExecuted { receipt })
+            }
+            RailMode::SmartHandoff => {
+                let instruction =
+                    self.confirm_and_handoff_tx(pending_tx_id, target_bank, auth_proof, now_ms)?;
+                Ok(ConfirmTransferOutcome::SmartHandoff { instruction })
+            }
+        }
+    }
+
+    pub fn update_handoff_target_bank(
+        &self,
+        pending_tx_id: String,
+        target_bank: String,
+    ) -> Result<HandoffInstruction, CoreError> {
+        let mut guard = self.db()?;
+        tx_pipeline::update_handoff_target_bank(guard.conn_mut(), &pending_tx_id, &target_bank)
+    }
+
+    pub fn reconcile_incoming_notification(
+        &self,
+        bank: String,
+        amount_uzs: i64,
+        timestamp_ms: i64,
+        raw_hash: String,
+    ) -> Result<ReconcileResult, CoreError> {
+        let mut guard = self.db()?;
+        tx_pipeline::reconcile_incoming_notification(
+            guard.conn_mut(),
+            &bank,
+            amount_uzs,
+            timestamp_ms,
+            &raw_hash,
+        )
+    }
+
+    pub fn expire_stale_pending_transfers(&self, now_ms: i64) -> Result<u32, CoreError> {
+        let mut guard = self.db()?;
+        tx_pipeline::expire_stale_pending_transfers(guard.conn_mut(), now_ms)
     }
 
     pub fn cancel_pending_tx(&self, pending_tx_id: String) -> Result<(), CoreError> {
@@ -492,6 +682,12 @@ impl ArgonCore {
         chat_engine::get_active_chat_feed(guard.conn(), now_ts)
     }
 
+    pub fn reactivate_unexecuted_chat_items(&self, now_ts: i64) -> Result<u32, CoreError> {
+        let guard = self.db()?;
+        let count = chat_engine::reactivate_unexecuted_chat_items(guard.conn(), now_ts)?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
     pub fn handle_chat_card_action(
         &self,
         default_card_id: String,
@@ -524,6 +720,16 @@ impl ArgonCore {
     ) -> Result<Vec<TransactionRecord>, CoreError> {
         let guard = self.db()?;
         analytics::list_card_transactions(guard.conn(), &card_id, limit)
+    }
+
+    pub fn search_transactions(
+        &self,
+        query: String,
+        card_id: Option<String>,
+        limit: u32,
+    ) -> Result<Vec<TransactionRecord>, CoreError> {
+        let guard = self.db()?;
+        analytics::search_transactions(guard.conn(), &query, card_id.as_deref(), limit)
     }
 
     pub fn record_incoming_transfer(
@@ -610,37 +816,40 @@ impl ArgonCore {
             speaker::enforce_speaker_policy_for_voice(guard.conn(), &spk)?;
         }
 
-        // Проверяем, загружена ли модель Tier 1 на случай, если Tier 0 не распознает фразу
-        let llm_infer_result: Option<(String, String, u32)> =
-            if ai_engine::parse_command_tier0_ru(&raw_command_ru).is_err() {
-                self.infer_tier1_with_loaded_llm(&raw_command_ru)?
-            } else {
-                None
-            };
-
-        let guard = self.db()?;
-        if let Some((model_id, raw_json, latency_ms)) = llm_infer_result {
-            let infer_closure = |_: &str| Ok((raw_json.clone(), latency_ms));
-            ai_engine::propose_command_cascade_ru(
-                guard.conn(),
-                &self.configs,
-                &source_card_id,
-                &raw_command_ru,
-                origin,
-                now_ts,
-                Some((&model_id, &infer_closure)),
-            )
-        } else {
-            ai_engine::propose_command_cascade_ru(
-                guard.conn(),
-                &self.configs,
-                &source_card_id,
-                &raw_command_ru,
-                origin,
-                now_ts,
-                None,
-            )
+        if llm::has_prompt_injection_ru(&raw_command_ru) {
+            return Ok(CommandProposal::NeedsClarification {
+                question_ru: "Запрос отклонён правилами безопасности: перевод и оплата возможны только с вашим явным подтверждением.".to_string(),
+            });
         }
+
+        if let Ok(intent) = ai_engine::parse_command_tier0_ru(&raw_command_ru) {
+            let guard = self.db()?;
+            return ai_engine::resolve_intent_to_proposal_ru(
+                guard.conn(),
+                &self.configs,
+                &source_card_id,
+                &raw_command_ru,
+                origin,
+                now_ts,
+                intent,
+                ParseTier::Tier0,
+            );
+        }
+
+        let llm_infer_result = self.infer_tier1_with_loaded_llm(&raw_command_ru)?;
+        let guard = self.db()?;
+        let tier1_ref = llm_infer_result
+            .as_ref()
+            .map(|(model_id, raw_json, latency_ms)| (model_id.as_str(), raw_json.as_str(), *latency_ms));
+        ai_engine::resolve_tier1_result_ru(
+            guard.conn(),
+            &self.configs,
+            &source_card_id,
+            &raw_command_ru,
+            origin,
+            now_ts,
+            tier1_ref,
+        )
     }
 
     /// Прямой разбор команды через загруженную локальную LLM Qwen3-1.7B (без короткого пути Tier 0).
@@ -655,6 +864,12 @@ impl ArgonCore {
             let guard = self.db()?;
             let spk = self.speaker_buf()?;
             speaker::enforce_speaker_policy_for_voice(guard.conn(), &spk)?;
+        }
+
+        if llm::has_prompt_injection_ru(&raw_command_ru) {
+            return Ok(CommandProposal::NeedsClarification {
+                question_ru: "Запрос отклонён правилами безопасности: перевод и оплата возможны только с вашим явным подтверждением.".to_string(),
+            });
         }
 
         let (model_id, raw_json, latency_ms) = self
@@ -684,6 +899,12 @@ impl ArgonCore {
         message_text: String,
         now_ts: i64,
     ) -> Result<CommandProposal, CoreError> {
+        if llm::has_prompt_injection_ru(&message_text) {
+            return Ok(CommandProposal::NeedsClarification {
+                question_ru: "Запрос отклонён правилами безопасности: перевод и оплата возможны только с вашим явным подтверждением.".to_string(),
+            });
+        }
+
         let masked_body = card::mask_balance_in_text(&card::mask_pan_in_text(&message_text));
         let ch = channel.trim();
         let snd = sender_label.trim();
@@ -777,63 +998,68 @@ impl ArgonCore {
                 .to_lowercase()
         });
 
-        // Сначала выгружаем предыдущую нативную модель, чтобы не удваивать ОЗУ на перезагрузке
-        {
-            let mut holder = self.llm_holder()?;
-            holder.native_backend = None;
-            holder.status = LlmStatus::Loading;
-        }
+        // Удерживаем `llm_execution` на время выгрузки и загрузки, чтобы два параллельных
+        // `llm_load` не удваивали пиковую ОЗУ; чтение `llm_status`/`llm_stats` идёт без блокировки (RwLock).
+        self.set_llm_status(LlmStatus::Loading);
+        self.set_llm_stats(None);
+        let mut holder = self.llm_execution()?;
+        holder.params = None;
+        holder.native_backend = None;
+        holder.foreign_backend = None;
 
         match LlamaCppRuntime::load(&model_path, model_id, &params) {
             Ok(runtime) => {
                 let info = runtime.info();
-                let mut holder = self.llm_holder()?;
-                holder.status = LlmStatus::Ready {
-                    model_id: info.model_id.clone(),
-                };
+                let initial_stats = runtime.stats();
                 holder.params = Some(params);
                 holder.foreign_backend = None;
                 holder.native_backend = Some(runtime);
+                self.set_llm_status(LlmStatus::Ready {
+                    model_id: info.model_id.clone(),
+                });
+                self.set_llm_stats(Some(initial_stats));
                 Ok(info)
             }
             Err(e) => {
-                if let Ok(mut holder) = self.llm_holder() {
-                    holder.status = LlmStatus::Failed {
-                        reason: e.to_string(),
-                    };
-                }
+                self.set_llm_status(LlmStatus::Failed {
+                    reason: e.to_string(),
+                });
                 Err(e)
             }
         }
     }
 
     pub fn llm_attach_foreign(&self, backend: Box<dyn ForeignLlm>, model_id: String) {
-        if let Ok(mut holder) = self.llm_holder() {
+        if let Ok(mut holder) = self.llm_execution() {
             holder.native_backend = None;
             holder.foreign_backend = Some(backend);
-            holder.status = LlmStatus::Ready { model_id };
+            self.set_llm_status(LlmStatus::Ready { model_id });
+            self.set_llm_stats(None);
         }
     }
 
     pub fn llm_unload(&self) {
-        if let Ok(mut holder) = self.llm_holder() {
-            holder.status = LlmStatus::NotLoaded;
+        if let Ok(mut holder) = self.llm_execution() {
             holder.params = None;
             holder.foreign_backend = None;
             holder.native_backend = None;
+            self.set_llm_status(LlmStatus::NotLoaded);
+            self.set_llm_stats(None);
         }
     }
 
     pub fn llm_status(&self) -> LlmStatus {
-        self.llm_holder()
-            .map(|h| h.status.clone())
+        self.llm_status
+            .read()
+            .map(|guard| guard.clone())
             .unwrap_or(LlmStatus::NotLoaded)
     }
 
     pub fn llm_stats(&self) -> Option<LlmRuntimeStats> {
-        self.llm_holder()
-            .ok()
-            .and_then(|h| h.native_backend.as_ref().map(|r| r.stats()))
+        self.llm_stats
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or(None)
     }
 
     pub fn get_gbnf_ru_intent_grammar(&self) -> String {
@@ -856,13 +1082,14 @@ impl ArgonCore {
         let prompt = format!(
             "Перефразируй вежливо и кратко на русском одним предложением, сохранив все числа без изменений: {template_body}"
         );
-        let mut holder = self.llm_holder()?;
+        let mut holder = self.llm_execution()?;
         if let Some(ref mut native) = holder.native_backend {
             if let Ok(out) = native.infer_standalone(&prompt, None, Some(64)) {
+                self.set_llm_stats(Some(native.stats()));
                 return Ok(verify_rephrased_chat_numbers(&template_body, &out.raw_text));
             }
         } else if let (LlmStatus::Ready { .. }, Some(backend)) =
-            (&holder.status, &holder.foreign_backend)
+            (self.llm_status(), &holder.foreign_backend)
         {
             if let Ok(candidate) = backend.infer(prompt, String::new(), 96) {
                 return Ok(verify_rephrased_chat_numbers(&template_body, &candidate));
@@ -975,3 +1202,133 @@ impl ArgonCore {
 }
 
 uniffi::setup_scaffolding!();
+
+#[cfg(not(target_os = "android"))]
+impl ArgonCore {
+    /// Каскадный разбор команды с внешним Tier 1 LLM-ответом (например, Coarena API).
+    /// Сохраняет все детерминированные проверки `ArgonCore` (`amount_span`, лимиты, контакты).
+    pub fn propose_command_with_external_tier1_ru(
+        &self,
+        source_card_id: String,
+        raw_command_ru: String,
+        origin: TxOrigin,
+        now_ts: i64,
+        external_tier1: Option<(&str, &str, u32)>,
+    ) -> Result<CommandProposal, CoreError> {
+        let guard = self.db()?;
+        if origin == TxOrigin::Voice {
+            let spk = self.speaker_buf()?;
+            speaker::enforce_speaker_policy_for_voice(guard.conn(), &spk)?;
+        }
+        match external_tier1 {
+            Some((model_id, raw_json, latency_ms)) => {
+                let infer_closure = |_: &str| Ok((raw_json.to_string(), latency_ms));
+                ai_engine::propose_command_cascade_ru(
+                    guard.conn(),
+                    &self.configs,
+                    &source_card_id,
+                    &raw_command_ru,
+                    origin,
+                    now_ts,
+                    Some((model_id, &infer_closure)),
+                )
+            }
+            None => ai_engine::propose_command_cascade_ru(
+                guard.conn(),
+                &self.configs,
+                &source_card_id,
+                &raw_command_ru,
+                origin,
+                now_ts,
+                None,
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    struct SlowForeignLlm;
+    impl ForeignLlm for SlowForeignLlm {
+        fn infer(&self, _prompt: String, _gbnf: String, _max_tokens: u32) -> Result<String, CoreError> {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(r#"{"intent":"TRANSFER","recipient":"папе","amount_span":"50 000"}"#.to_string())
+        }
+    }
+
+    #[test]
+    fn test_llm_status_and_stats_reads_do_not_block_during_inference() {
+        let engine = Arc::new(
+            ArgonCore::new(
+                ":memory:".to_string(),
+                b"0123456789abcdef0123456789abcdef".to_vec(),
+                include_str!("../../../config/test_card_bins.json").to_string(),
+                include_str!("../../../config/test_notification_rules.json").to_string(),
+                include_str!("../../../config/test_engine_limits.json").to_string(),
+            )
+            .expect("ArgonCore init"),
+        );
+
+        engine.llm_attach_foreign(Box::new(SlowForeignLlm), "slow-mock-llm".to_string());
+        assert_eq!(
+            engine.llm_status(),
+            LlmStatus::Ready {
+                model_id: "slow-mock-llm".to_string()
+            }
+        );
+
+        let card = engine
+            .add_user_card("4187 8000 0000 4911".to_string(), 100_000_000, true, 1_730_000_000)
+            .unwrap();
+        engine
+            .add_contact_with_aliases(
+                "Папа".to_string(),
+                "8600 4900 0000 0000".to_string(),
+                "tok_dad".to_string(),
+                vec!["папа".to_string(), "папе".to_string()],
+                1_730_000_000,
+            )
+            .unwrap();
+
+        let engine_clone = Arc::clone(&engine);
+        let card_id = card.id.clone();
+        let infer_handle = std::thread::spawn(move || {
+            engine_clone.propose_command_with_llm_ru(
+                card_id,
+                "скинь папе 50 000 сум".to_string(),
+                TxOrigin::Text,
+                1_730_000_001,
+            )
+        });
+
+        // Даём потоку инференса захватить мьютекс выполнения LLM
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Вызовы llm_status() и llm_stats() обязаны возвращаться немедленно (< 100 мс),
+        // не блокируясь за долгим 300-мс инференсом
+        let t0 = Instant::now();
+        let status = engine.llm_status();
+        let stats = engine.llm_stats();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(
+            status,
+            LlmStatus::Ready {
+                model_id: "slow-mock-llm".to_string()
+            }
+        );
+        let _ = stats;
+        assert!(
+            elapsed.as_millis() < 100,
+            "llm_status/stats read took {} ms, must be non-blocking (< 100 ms)",
+            elapsed.as_millis()
+        );
+
+        let outcome = infer_handle.join().expect("thread join").expect("infer ok");
+        assert!(matches!(outcome, CommandProposal::PaymentProposed { .. }));
+    }
+}

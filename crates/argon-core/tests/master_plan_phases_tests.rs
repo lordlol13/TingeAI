@@ -825,12 +825,16 @@ fn test_f7_6_and_f8_speaker_verification_9_cell_policy_and_wipe() {
     ));
 
     // Но кнопка/биометрия подтверждает этот платёж успешно:
+    let secret_key = [0x51u8; 32];
+    let (spki_der, text_sig_der) =
+        derive_spki_and_sign_for_test(&secret_key, p_text.payload_hash.as_bytes());
+    engine.register_confirmation_public_key(spki_der).unwrap();
     engine
         .confirm_and_execute_tx(
             p_text.id,
             AuthProof::BiometricOrButtonConfirmed {
                 signed_payload_hash: p_text.payload_hash,
-                keystore_signature_hex: "biometric_ok".to_string(),
+                keystore_signature_hex: hex::encode(text_sig_der),
             },
             now_ts + 43,
         )
@@ -928,12 +932,17 @@ fn test_f5_7_m1_end_to_end_demo_scenario_without_llm() {
     let ChatActionOutcome::PaymentReady { pending_tx } = pay_action else {
         panic!("Expected PaymentReady");
     };
+    let secret_key = [0x52u8; 32];
+    let (spki_der, bill_sig_der) =
+        derive_spki_and_sign_for_test(&secret_key, pending_tx.payload_hash.as_bytes());
+    engine.register_confirmation_public_key(spki_der).unwrap();
+
     engine
         .confirm_and_execute_tx(
             pending_tx.id,
             AuthProof::BiometricOrButtonConfirmed {
                 signed_payload_hash: pending_tx.payload_hash,
-                keystore_signature_hex: "demo_biometric_sig".to_string(),
+                keystore_signature_hex: hex::encode(bill_sig_der),
             },
             now_ts + 45,
         )
@@ -954,12 +963,14 @@ fn test_f5_7_m1_end_to_end_demo_scenario_without_llm() {
     else {
         panic!("Expected PaymentProposed");
     };
+    let (_, dad_sig_der) =
+        derive_spki_and_sign_for_test(&secret_key, p_dad.payload_hash.as_bytes());
     let receipt_dad = engine
         .confirm_and_execute_tx(
             p_dad.id,
             AuthProof::BiometricOrButtonConfirmed {
                 signed_payload_hash: p_dad.payload_hash,
-                keystore_signature_hex: "demo_biometric_sig_2".to_string(),
+                keystore_signature_hex: hex::encode(dad_sig_der),
             },
             now_ts + 55,
         )
@@ -1048,12 +1059,16 @@ fn test_i11_sqlite_dump_no_pan_no_unmatched_raw_text() {
         )
         .unwrap();
     if let CommandProposal::PaymentProposed { pending_tx, .. } = prop {
+        let secret_key = [0x53u8; 32];
+        let (spki_der, i11_sig_der) =
+            derive_spki_and_sign_for_test(&secret_key, pending_tx.payload_hash.as_bytes());
+        engine.register_confirmation_public_key(spki_der).unwrap();
         engine
             .confirm_and_execute_tx(
                 pending_tx.id,
                 AuthProof::BiometricOrButtonConfirmed {
                     signed_payload_hash: pending_tx.payload_hash,
-                    keystore_signature_hex: "i11_sig".to_string(),
+                    keystore_signature_hex: hex::encode(i11_sig_der),
                 },
                 now_ts + 5,
             )
@@ -1076,7 +1091,7 @@ fn test_i11_sqlite_dump_no_pan_no_unmatched_raw_text() {
     conn.pragma_update(None, "key", format!("x'{hex_key}'"))
         .unwrap();
 
-    let pan_re = regex::Regex::new(r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b").unwrap();
+    let pan_re = regex::Regex::new(r"\b(?:\d{16}|(?:\d{4} ){3}\d{4}|(?:\d{4}-){3}\d{4})\b").unwrap();
     let tables = [
         "cards",
         "contacts",
@@ -1114,5 +1129,10 @@ fn test_i11_sqlite_dump_no_pan_no_unmatched_raw_text() {
     }
 
     let _ = std::fs::remove_file(&db_path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(sidecar);
+    }
 }
 

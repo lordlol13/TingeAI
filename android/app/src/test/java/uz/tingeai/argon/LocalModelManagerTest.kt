@@ -51,14 +51,17 @@ class LocalModelManagerTest {
     fun clampsMobileThreadRecommendationAndFormatsUzs() {
         val lowCore = LocalModelManager.recommendMobileLlmParams(4)
         assertEquals(2u, lowCore.nThreads)
+        assertEquals(4u, lowCore.nThreadsBatch)
         assertEquals(1024u, lowCore.nCtx)
         assertEquals(0.0f, lowCore.temperature)
 
         val eightCore = LocalModelManager.recommendMobileLlmParams(8)
         assertEquals(4u, eightCore.nThreads)
+        assertEquals(6u, eightCore.nThreadsBatch)
 
         val manyCore = LocalModelManager.recommendMobileLlmParams(16)
-        assertEquals(6u, manyCore.nThreads)
+        assertEquals(4u, manyCore.nThreads)
+        assertEquals(6u, manyCore.nThreadsBatch)
 
         assertEquals("50 000 сум", Money.formatTiyinToUzs(5_000_000L))
         assertEquals("120 000 сум", Money.formatTiyinToUzs(12_000_000L))

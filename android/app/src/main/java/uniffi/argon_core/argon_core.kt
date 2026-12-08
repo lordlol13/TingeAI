@@ -30,6 +30,8 @@ import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.ConcurrentHashMap
+import android.os.Build
+import androidx.annotation.RequiresApi
 import java.util.concurrent.atomic.AtomicBoolean
 
 // This is a helper for safely working with byte buffers returned from the Rust code.
@@ -59,7 +61,7 @@ open class RustBuffer : Structure() {
     companion object {
         internal fun alloc(size: ULong = 0UL) = uniffiRustCall() { status ->
             // Note: need to convert the size to a `Long` value to make this work with JVM.
-            UniffiLib.INSTANCE.ffi_argon_core_rustbuffer_alloc(size.toLong(), status)
+            UniffiLib.ffi_argon_core_rustbuffer_alloc(size.toLong(), status)
         }.also {
             if(it.data == null) {
                throw RuntimeException("RustBuffer.alloc() returned null data pointer (size=${size})")
@@ -75,49 +77,15 @@ open class RustBuffer : Structure() {
         }
 
         internal fun free(buf: RustBuffer.ByValue) = uniffiRustCall() { status ->
-            UniffiLib.INSTANCE.ffi_argon_core_rustbuffer_free(buf, status)
+            UniffiLib.ffi_argon_core_rustbuffer_free(buf, status)
         }
     }
 
     @Suppress("TooGenericExceptionThrown")
     fun asByteBuffer() =
-        this.data?.getByteBuffer(0, this.len.toLong())?.also {
+        this.data?.getByteBuffer(0, this.len)?.also {
             it.order(ByteOrder.BIG_ENDIAN)
         }
-}
-
-/**
- * The equivalent of the `*mut RustBuffer` type.
- * Required for callbacks taking in an out pointer.
- *
- * Size is the sum of all values in the struct.
- *
- * @suppress
- */
-class RustBufferByReference : ByReference(16) {
-    /**
-     * Set the pointed-to `RustBuffer` to the given value.
-     */
-    fun setValue(value: RustBuffer.ByValue) {
-        // NOTE: The offsets are as they are in the C-like struct.
-        val pointer = getPointer()
-        pointer.setLong(0, value.capacity)
-        pointer.setLong(8, value.len)
-        pointer.setPointer(16, value.data)
-    }
-
-    /**
-     * Get a `RustBuffer.ByValue` from this reference.
-     */
-    fun getValue(): RustBuffer.ByValue {
-        val pointer = getPointer()
-        val value = RustBuffer.ByValue()
-        value.writeField("capacity", pointer.getLong(0))
-        value.writeField("len", pointer.getLong(8))
-        value.writeField("data", pointer.getLong(16))
-
-        return value
-    }
 }
 
 // This is a helper for safely passing byte references into the rust code.
@@ -132,6 +100,53 @@ internal open class ForeignBytes : Structure() {
     @JvmField var data: Pointer? = null
 
     class ByValue : ForeignBytes(), Structure.ByValue
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` AND `&mut [u8]` / `[ByMutRef] bytes`
+// arguments.
+//
+// Both take the identical zero-copy path: a direct `ByteBuffer`'s native
+// address is handed to Rust as a borrow for the duration of the (synchronous)
+// call. For `&mut [u8]` arguments Rust may WRITE through this pointer, and the
+// writes land directly in the caller's `ByteBuffer` — there is no read-only
+// direct-buffer distinction at the JNA layer, so callers that pass a buffer
+// they expect to stay unmodified must not use a `&mut [u8]` function.
+//
+// Only `lower` is valid — zero-copy byte buffers only flow foreign -> Rust,
+// and only in argument position. `lift`, `read`, `write`, and
+// `allocationSize` have no sound implementation here and all panic at
+// runtime. The `FfiConverter` interface is implemented so that the
+// compiler enforces the full method set (rather than relying on eyeball).
+//
+// The provided `ByteBuffer` MUST be direct — only direct buffers have a
+// stable native address that JNA can expose via `getDirectBufferPointer`.
+// Rust borrows [position, limit); position and limit are not changed.
+// The returned `ForeignBytes.ByValue` is only valid for the duration of
+// the FFI call; the Rust side treats it as a borrow.
+internal object FfiConverterByRefBytes : FfiConverter<java.nio.ByteBuffer, ForeignBytes.ByValue> {
+    override fun lower(value: java.nio.ByteBuffer): ForeignBytes.ByValue {
+        require(value.isDirect) { "UniFFI zero-copy &[u8] requires a direct ByteBuffer. Use ByteBuffer.allocateDirect()." }
+        val remaining = value.remaining()
+        val fb = ForeignBytes.ByValue()
+        fb.len = remaining
+        // Zero-length direct buffers: skip getDirectBufferPointer (platform-variable behavior)
+        // and pass null. The Rust side treats (null, 0) as &[].
+        // getDirectBufferPointer ignores position(), so offset the pointer by it.
+        fb.data = if (remaining == 0) null else com.sun.jna.Native.getDirectBufferPointer(value)?.share(value.position().toLong())
+        return fb
+    }
+
+    override fun lift(value: ForeignBytes.ByValue): java.nio.ByteBuffer =
+        error("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+
+    override fun read(buf: java.nio.ByteBuffer): java.nio.ByteBuffer =
+        error("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+
+    override fun write(value: java.nio.ByteBuffer, buf: java.nio.ByteBuffer): Unit =
+        error("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+
+    override fun allocationSize(value: java.nio.ByteBuffer): ULong =
+        error("ByRef bytes have no RustBuffer allocation size: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
 }
 /**
  * The FfiConverter interface handles converter types to and from the FFI
@@ -259,23 +274,71 @@ interface UniffiRustCallStatusErrorHandler<E> {
     fun lift(error_buf: RustBuffer.ByValue): E;
 }
 
+/**
+ * Reusable native memory for the `RustCallStatus` out-parameter of Kotlin -> Rust calls.
+ *
+ * Every FFI function that can fail takes a pointer to a `RustCallStatus`, which Rust writes to
+ * only when the call fails. Passing a `UniffiRustCallStatus` JNA `Structure` for it means
+ * allocating the Structure (and its nested `RustBuffer` and native `Memory`) on every call, and
+ * JNA copying it to and from native memory by reflection before and after the call. That costs
+ * far more than the call itself. Instead, FFI functions take the status as a plain `Pointer` to
+ * this buffer, and a `Structure` is only built when Rust reports an error.
+ *
+ * Rust expects the caller to have set the status to success before the call, and leaves it alone
+ * when the call succeeds. One buffer per thread is enough, even when a call re-enters Rust from a
+ * callback interface on the same thread, as long as whoever reads a failure also resets the
+ * buffer (`takeFailure`). The buffer is then all zeros at every moment except between Rust
+ * writing a failure and the caller reading it, so an inner call's failure can't become the
+ * result of the call it's nested in, and a successful call reads the zeros Rust left untouched.
+ *
+ * Thread safety: each thread has its own buffer (a `ThreadLocal`), and Rust only writes to the
+ * status during the call, on the calling thread, so a buffer is never shared between threads.
+ *
+ * @suppress
+ */
+internal object UniffiRustCallStatusBuffer {
+    private val size: Int = UniffiRustCallStatus().size()
+
+    // Not `ThreadLocal.withInitial`, which needs Android API level 26.
+    private val buffer = object : ThreadLocal<com.sun.jna.Memory>() {
+        override fun initialValue() = com.sun.jna.Memory(size.toLong()).also { it.clear() }
+    }
+
+    // get() is nullable on some platforms (Android) and not on others (JDK).
+    // `!!` ensures it works in both environments.
+    // `get()` never returns a null value since we implement `initialValue()`.
+    fun get(): Pointer = buffer.get()!!
+
+    /** Copy a failed call's status out for the error handlers and reset the buffer to success. */
+    fun takeFailure(buffer: Pointer): UniffiRustCallStatus {
+        val status = UniffiRustCallStatus()
+        status.pointer.write(0, buffer.getByteArray(0, size), 0, size)
+        status.read()
+        buffer.setByte(0, UNIFFI_CALL_SUCCESS)
+        return status
+    }
+}
+
 // Helpers for calling Rust
 // In practice we usually need to be synchronized to call this safely, so it doesn't
 // synchronize itself
 
 // Call a rust function that returns a Result<>.  Pass in the Error class companion that corresponds to the Err
-private inline fun <U, E: kotlin.Exception> uniffiRustCallWithError(errorHandler: UniffiRustCallStatusErrorHandler<E>, callback: (UniffiRustCallStatus) -> U): U {
-    var status = UniffiRustCallStatus()
+//
+// `callback` receives a pointer to the `RustCallStatus` to pass to the FFI function.
+private inline fun <U, E: kotlin.Exception> uniffiRustCallWithError(errorHandler: UniffiRustCallStatusErrorHandler<E>, callback: (Pointer) -> U): U {
+    val status = UniffiRustCallStatusBuffer.get()
     val return_value = callback(status)
-    uniffiCheckCallStatus(errorHandler, status)
+    // `code` is the first field, a single byte.
+    if (status.getByte(0) != UNIFFI_CALL_SUCCESS) {
+        uniffiHandleCallError(errorHandler, UniffiRustCallStatusBuffer.takeFailure(status))
+    }
     return return_value
 }
 
-// Check UniffiRustCallStatus and throw an error if the call wasn't successful
-private fun<E: kotlin.Exception> uniffiCheckCallStatus(errorHandler: UniffiRustCallStatusErrorHandler<E>, status: UniffiRustCallStatus) {
-    if (status.isSuccess()) {
-        return
-    } else if (status.isError()) {
+// Throw the exception for a failed call's UniffiRustCallStatus
+private fun<E: kotlin.Exception> uniffiHandleCallError(errorHandler: UniffiRustCallStatusErrorHandler<E>, status: UniffiRustCallStatus): Nothing {
+    if (status.isError()) {
         throw errorHandler.lift(status.error_buf)
     } else if (status.isPanic()) {
         // when the rust code sees a panic, it tries to construct a rustbuffer
@@ -287,7 +350,7 @@ private fun<E: kotlin.Exception> uniffiCheckCallStatus(errorHandler: UniffiRustC
             throw InternalException("Rust panic")
         }
     } else {
-        throw InternalException("Unknown rust call status: $status.code")
+        throw InternalException("Unknown rust call status: ${status.code}")
     }
 }
 
@@ -304,7 +367,7 @@ object UniffiNullRustCallStatusErrorHandler: UniffiRustCallStatusErrorHandler<In
 }
 
 // Call a rust function that returns a plain value
-private inline fun <U> uniffiRustCall(callback: (UniffiRustCallStatus) -> U): U {
+private inline fun <U> uniffiRustCall(callback: (Pointer) -> U): U {
     return uniffiRustCallWithError(UniffiNullRustCallStatusErrorHandler, callback)
 }
 
@@ -315,9 +378,10 @@ internal inline fun<T> uniffiTraitInterfaceCall(
 ) {
     try {
         writeReturn(makeCall())
-    } catch(e: kotlin.Exception) {
+    } catch(e: kotlin.Throwable) {
+        val err = try { e.stackTraceToString() } catch(_: Throwable) { "" }
         callStatus.code = UNIFFI_CALL_UNEXPECTED_ERROR
-        callStatus.error_buf = FfiConverterString.lower(e.toString())
+        callStatus.error_buf = FfiConverterString.lower(err)
     }
 }
 
@@ -329,31 +393,44 @@ internal inline fun<T, reified E: Throwable> uniffiTraitInterfaceCallWithError(
 ) {
     try {
         writeReturn(makeCall())
-    } catch(e: kotlin.Exception) {
+    } catch(e: kotlin.Throwable) {
         if (e is E) {
             callStatus.code = UNIFFI_CALL_ERROR
             callStatus.error_buf = lowerError(e)
         } else {
+            val err = try { e.stackTraceToString() } catch(_: Throwable) { "" }
             callStatus.code = UNIFFI_CALL_UNEXPECTED_ERROR
-            callStatus.error_buf = FfiConverterString.lower(e.toString())
+            callStatus.error_buf = FfiConverterString.lower(err)
         }
     }
 }
+// Initial value and increment amount for handles. 
+// These ensure that Kotlin-generated handles always have the lowest bit set
+private const val UNIFFI_HANDLEMAP_INITIAL = 1.toLong()
+private const val UNIFFI_HANDLEMAP_DELTA = 2.toLong()
+
 // Map handles to objects
 //
 // This is used pass an opaque 64-bit handle representing a foreign object to the Rust code.
 internal class UniffiHandleMap<T: Any> {
     private val map = ConcurrentHashMap<Long, T>()
-    private val counter = java.util.concurrent.atomic.AtomicLong(0)
+    // Start 
+    private val counter = java.util.concurrent.atomic.AtomicLong(UNIFFI_HANDLEMAP_INITIAL)
 
     val size: Int
         get() = map.size
 
     // Insert a new object into the handle map and get a handle for it
     fun insert(obj: T): Long {
-        val handle = counter.getAndAdd(1)
+        val handle = counter.getAndAdd(UNIFFI_HANDLEMAP_DELTA)
         map.put(handle, obj)
         return handle
+    }
+
+    // Clone a handle, creating a new one
+    fun clone(handle: Long): Long {
+        val obj = map.get(handle) ?: throw InternalException("UniffiHandleMap.clone: Invalid handle")
+        return insert(obj)
     }
 
     // Get an object from the handle map
@@ -378,1072 +455,1002 @@ private fun findLibraryName(componentName: String): String {
     return "argon_core"
 }
 
-private inline fun <reified Lib : Library> loadIndirect(
-    componentName: String
-): Lib {
-    return Native.load<Lib>(findLibraryName(componentName), Lib::class.java)
-}
-
 // Define FFI callback types
 internal interface UniffiRustFutureContinuationCallback : com.sun.jna.Callback {
     fun callback(`data`: Long,`pollResult`: Byte,)
 }
-internal interface UniffiForeignFutureFree : com.sun.jna.Callback {
+internal interface UniffiForeignFutureDroppedCallback : com.sun.jna.Callback {
     fun callback(`handle`: Long,)
 }
 internal interface UniffiCallbackInterfaceFree : com.sun.jna.Callback {
     fun callback(`handle`: Long,)
 }
+internal interface UniffiCallbackInterfaceClone : com.sun.jna.Callback {
+    fun callback(`handle`: Long,)
+    : Long
+}
 @Structure.FieldOrder("handle", "free")
-internal open class UniffiForeignFuture(
+internal open class UniffiForeignFutureDroppedCallbackStruct(
     @JvmField internal var `handle`: Long = 0.toLong(),
-    @JvmField internal var `free`: UniffiForeignFutureFree? = null,
+    @JvmField internal var `free`: UniffiForeignFutureDroppedCallback? = null,
 ) : Structure() {
     class UniffiByValue(
         `handle`: Long = 0.toLong(),
-        `free`: UniffiForeignFutureFree? = null,
-    ): UniffiForeignFuture(`handle`,`free`,), Structure.ByValue
+        `free`: UniffiForeignFutureDroppedCallback? = null,
+    ): UniffiForeignFutureDroppedCallbackStruct(`handle`,`free`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFuture) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureDroppedCallbackStruct) {
         `handle` = other.`handle`
         `free` = other.`free`
     }
 
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructU8(
+internal open class UniffiForeignFutureResultU8(
     @JvmField internal var `returnValue`: Byte = 0.toByte(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Byte = 0.toByte(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructU8(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultU8(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructU8) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU8) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteU8 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructU8.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU8.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructI8(
+internal open class UniffiForeignFutureResultI8(
     @JvmField internal var `returnValue`: Byte = 0.toByte(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Byte = 0.toByte(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructI8(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultI8(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructI8) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI8) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteI8 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructI8.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI8.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructU16(
+internal open class UniffiForeignFutureResultU16(
     @JvmField internal var `returnValue`: Short = 0.toShort(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Short = 0.toShort(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructU16(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultU16(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructU16) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU16) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteU16 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructU16.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU16.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructI16(
+internal open class UniffiForeignFutureResultI16(
     @JvmField internal var `returnValue`: Short = 0.toShort(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Short = 0.toShort(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructI16(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultI16(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructI16) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI16) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteI16 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructI16.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI16.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructU32(
+internal open class UniffiForeignFutureResultU32(
     @JvmField internal var `returnValue`: Int = 0,
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Int = 0,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructU32(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultU32(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructU32) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU32) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteU32 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructU32.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU32.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructI32(
+internal open class UniffiForeignFutureResultI32(
     @JvmField internal var `returnValue`: Int = 0,
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Int = 0,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructI32(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultI32(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructI32) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI32) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteI32 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructI32.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI32.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructU64(
+internal open class UniffiForeignFutureResultU64(
     @JvmField internal var `returnValue`: Long = 0.toLong(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Long = 0.toLong(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructU64(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultU64(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructU64) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU64) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteU64 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructU64.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU64.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructI64(
+internal open class UniffiForeignFutureResultI64(
     @JvmField internal var `returnValue`: Long = 0.toLong(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Long = 0.toLong(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructI64(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultI64(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructI64) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI64) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteI64 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructI64.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI64.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructF32(
+internal open class UniffiForeignFutureResultF32(
     @JvmField internal var `returnValue`: Float = 0.0f,
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Float = 0.0f,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructF32(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultF32(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructF32) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultF32) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteF32 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructF32.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultF32.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructF64(
+internal open class UniffiForeignFutureResultF64(
     @JvmField internal var `returnValue`: Double = 0.0,
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Double = 0.0,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructF64(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultF64(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructF64) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultF64) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteF64 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructF64.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultF64.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructPointer(
-    @JvmField internal var `returnValue`: Pointer = Pointer.NULL,
-    @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-) : Structure() {
-    class UniffiByValue(
-        `returnValue`: Pointer = Pointer.NULL,
-        `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructPointer(`returnValue`,`callStatus`,), Structure.ByValue
-
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructPointer) {
-        `returnValue` = other.`returnValue`
-        `callStatus` = other.`callStatus`
-    }
-
-}
-internal interface UniffiForeignFutureCompletePointer : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructPointer.UniffiByValue,)
-}
-@Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructRustBuffer(
+internal open class UniffiForeignFutureResultRustBuffer(
     @JvmField internal var `returnValue`: RustBuffer.ByValue = RustBuffer.ByValue(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: RustBuffer.ByValue = RustBuffer.ByValue(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructRustBuffer(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultRustBuffer(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructRustBuffer) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultRustBuffer) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteRustBuffer : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructRustBuffer.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultRustBuffer.UniffiByValue,)
 }
 @Structure.FieldOrder("callStatus")
-internal open class UniffiForeignFutureStructVoid(
+internal open class UniffiForeignFutureResultVoid(
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructVoid(`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultVoid(`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructVoid) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultVoid) {
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructVoid.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultVoid.UniffiByValue,)
 }
 internal interface UniffiCallbackInterfaceForeignLlmMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`prompt`: RustBuffer.ByValue,`gbnf`: RustBuffer.ByValue,`maxTokens`: Int,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-@Structure.FieldOrder("infer", "uniffiFree")
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "infer")
 internal open class UniffiVTableCallbackInterfaceForeignLlm(
-    @JvmField internal var `infer`: UniffiCallbackInterfaceForeignLlmMethod0? = null,
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+    @JvmField internal var `infer`: UniffiCallbackInterfaceForeignLlmMethod0? = null,
 ) : Structure() {
     class UniffiByValue(
-        `infer`: UniffiCallbackInterfaceForeignLlmMethod0? = null,
         `uniffiFree`: UniffiCallbackInterfaceFree? = null,
-    ): UniffiVTableCallbackInterfaceForeignLlm(`infer`,`uniffiFree`,), Structure.ByValue
+        `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+        `infer`: UniffiCallbackInterfaceForeignLlmMethod0? = null,
+    ): UniffiVTableCallbackInterfaceForeignLlm(`uniffiFree`,`uniffiClone`,`infer`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceForeignLlm) {
-        `infer` = other.`infer`
         `uniffiFree` = other.`uniffiFree`
+        `uniffiClone` = other.`uniffiClone`
+        `infer` = other.`infer`
     }
 
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
-internal interface UniffiLib : Library {
-    companion object {
-        internal val INSTANCE: UniffiLib by lazy {
-            loadIndirect<UniffiLib>(componentName = "argon_core")
-            .also { lib: UniffiLib ->
-                uniffiCheckContractApiVersion(lib)
-                uniffiCheckApiChecksums(lib)
-                uniffiCallbackInterfaceForeignLlm.register(lib)
-                }
-        }
-        
-        // The Cleaner for the whole library
-        internal val CLEANER: UniffiCleaner by lazy {
-            UniffiCleaner.create()
-        }
+// For large crates we prevent `MethodTooLargeException` (see #2340)
+// N.B. the name of the extension is very misleading, since it is
+// rather `InterfaceTooLargeException`, caused by too many methods
+// in the interface for large crates.
+//
+// By splitting the otherwise huge interface into two parts
+// * UniffiLib (this)
+// * IntegrityCheckingUniffiLib
+// And all checksum methods are put into `IntegrityCheckingUniffiLib`
+// we allow for ~2x as many methods in the UniffiLib interface.
+//
+// Note: above all written when we used JNA's `loadIndirect` etc.
+// We now use JNA's "direct mapping" - unclear if same considerations apply exactly.
+internal object IntegrityCheckingUniffiLib {
+    init {
+        Native.register(IntegrityCheckingUniffiLib::class.java, findLibraryName(componentName = "argon_core"))
+        uniffiCheckContractApiVersion(this)
+        uniffiCheckApiChecksums(this)
     }
 
-    fun uniffi_argon_core_fn_clone_argoncore(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): Pointer
-    fun uniffi_argon_core_fn_free_argoncore(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_constructor_argoncore_new(`dbPath`: RustBuffer.ByValue,`encryptionKey`: RustBuffer.ByValue,`binsJson`: RustBuffer.ByValue,`notificationsJson`: RustBuffer.ByValue,`limitsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Pointer
-    fun uniffi_argon_core_fn_method_argoncore_add_contact_with_aliases(`ptr`: Pointer,`displayName`: RustBuffer.ByValue,`rawCardPan`: RustBuffer.ByValue,`cardToken`: RustBuffer.ByValue,`aliasesRu`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_add_recurring_bill(`ptr`: Pointer,`title`: RustBuffer.ByValue,`category`: RustBuffer.ByValue,`recipientToken`: RustBuffer.ByValue,`expectedAmountTiyin`: Long,`dueDayOfMonth`: Int,`nextDueAt`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_add_recurring_bill_with_display(`ptr`: Pointer,`title`: RustBuffer.ByValue,`category`: RustBuffer.ByValue,`recipientDisplay`: RustBuffer.ByValue,`recipientToken`: RustBuffer.ByValue,`expectedAmountTiyin`: Long,`dueDayOfMonth`: Int,`nextDueAt`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_add_user_card(`ptr`: Pointer,`rawPanInput`: RustBuffer.ByValue,`initialBalanceTiyin`: Long,`isDefault`: Byte,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_analyze_message_with_llm_ru(`ptr`: Pointer,`sourceCardId`: RustBuffer.ByValue,`channel`: RustBuffer.ByValue,`senderLabel`: RustBuffer.ByValue,`messageText`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_cancel_pending_tx(`ptr`: Pointer,`pendingTxId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_method_argoncore_compute_next_due_at(`ptr`: Pointer,`dueDayOfMonth`: Int,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Long
-    fun uniffi_argon_core_fn_method_argoncore_confirm_and_execute_tx(`ptr`: Pointer,`pendingTxId`: RustBuffer.ByValue,`authProof`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_confirm_schedule_bill_proposal(`ptr`: Pointer,`title`: RustBuffer.ByValue,`category`: RustBuffer.ByValue,`recipientDisplay`: RustBuffer.ByValue,`recipientToken`: RustBuffer.ByValue,`expectedAmountTiyin`: Long,`dueDayOfMonth`: Int,`nextDueAt`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_core_info(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_create_transfer_proposal(`ptr`: Pointer,`sourceCardId`: RustBuffer.ByValue,`recipientQueryRu`: RustBuffer.ByValue,`amountTiyin`: Long,`rawSourceText`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_create_transfer_proposal_by_contact_id(`ptr`: Pointer,`sourceCardId`: RustBuffer.ByValue,`contactId`: RustBuffer.ByValue,`amountTiyin`: Long,`rawSourceText`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_delete_all_models(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_method_argoncore_delete_contact(`ptr`: Pointer,`contactId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_method_argoncore_delete_recurring_bill(`ptr`: Pointer,`billId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_method_argoncore_delete_user_card(`ptr`: Pointer,`cardId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_method_argoncore_evaluate_deterministic_triggers(`ptr`: Pointer,`defaultCardId`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_evaluate_voice_confirmation_phrase_ru(`ptr`: Pointer,`rawTranscriptRu`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_execute_voice_or_text_command(`ptr`: Pointer,`sourceCardId`: RustBuffer.ByValue,`rawCommandRu`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_format_tiyin_ru(`ptr`: Pointer,`amountTiyin`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_get_active_chat_feed(`ptr`: Pointer,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_get_gbnf_ru_intent_grammar(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_get_gbnf_tool_call_grammar(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_get_monthly_spend_by_category(`ptr`: Pointer,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_get_pending_tx(`ptr`: Pointer,`pendingTxId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_get_total_balance_tiyin(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): Long
-    fun uniffi_argon_core_fn_method_argoncore_handle_chat_card_action(`ptr`: Pointer,`defaultCardId`: RustBuffer.ByValue,`chatItemId`: RustBuffer.ByValue,`action`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_ingest_notification(`ptr`: Pointer,`sourcePackage`: RustBuffer.ByValue,`rawText`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_ingest_notification_with_title(`ptr`: Pointer,`sourcePackage`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`rawText`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_ingest_shared_text(`ptr`: Pointer,`rawText`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_inspect_card(`ptr`: Pointer,`rawInput`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_list_card_transactions(`ptr`: Pointer,`cardId`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_list_contacts(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_list_models(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_list_network_events(`ptr`: Pointer,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_list_recent_transactions(`ptr`: Pointer,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_list_recurring_bills(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_list_user_cards(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_llm_attach_foreign(`ptr`: Pointer,`backend`: Long,`modelId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_method_argoncore_llm_load(`ptr`: Pointer,`modelPath`: RustBuffer.ByValue,`params`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_llm_stats(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_llm_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_llm_unload(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_method_argoncore_log_network_event(`ptr`: Pointer,`host`: RustBuffer.ByValue,`purpose`: RustBuffer.ByValue,`bytes`: Long,`ts`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_method_argoncore_parse_command_tier0_ru(`ptr`: Pointer,`rawCommandRu`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_propose_command_ru(`ptr`: Pointer,`sourceCardId`: RustBuffer.ByValue,`rawCommandRu`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_propose_command_with_llm_ru(`ptr`: Pointer,`sourceCardId`: RustBuffer.ByValue,`rawCommandRu`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_propose_from_command_ru(`ptr`: Pointer,`sourceCardId`: RustBuffer.ByValue,`rawCommandRu`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_record_incoming_transfer(`ptr`: Pointer,`cardId`: RustBuffer.ByValue,`senderDisplay`: RustBuffer.ByValue,`amountTiyin`: Long,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_register_confirmation_public_key(`ptr`: Pointer,`publicKeyDer`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_method_argoncore_register_model(`ptr`: Pointer,`kind`: RustBuffer.ByValue,`modelId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`sha256`: RustBuffer.ByValue,`sizeBytes`: Long,`license`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_rephrase_chat_item_ru(`ptr`: Pointer,`chatItemId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_set_default_card(`ptr`: Pointer,`cardId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_speaker_delete_profile(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_method_argoncore_speaker_enroll_add_sample(`ptr`: Pointer,`embedding`: RustBuffer.ByValue,`modelId`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_speaker_enroll_finish(`ptr`: Pointer,`nowTs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_speaker_profile_info(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_speaker_set_enforce_owner(`ptr`: Pointer,`enforce`: Byte,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_method_argoncore_speaker_verify(`ptr`: Pointer,`embedding`: RustBuffer.ByValue,`modelId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_argon_core_fn_method_argoncore_wipe_all_data(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_fn_init_callback_vtable_foreignllm(`vtable`: UniffiVTableCallbackInterfaceForeignLlm,
-    ): Unit
-    fun ffi_argon_core_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun ffi_argon_core_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun ffi_argon_core_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun ffi_argon_core_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun ffi_argon_core_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_u8(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_u8(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun ffi_argon_core_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_i8(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_i8(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun ffi_argon_core_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_u16(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_u16(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Short
-    fun ffi_argon_core_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_i16(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_i16(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Short
-    fun ffi_argon_core_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_u32(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_u32(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    internal fun ensureInitialized() = Unit
+    external fun uniffi_argon_core_checksum_method_argoncore_active_payment_rail_kind(
     ): Int
-    fun ffi_argon_core_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_i32(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_i32(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_argon_core_checksum_method_argoncore_add_contact_with_aliases(
     ): Int
-    fun ffi_argon_core_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_u64(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_u64(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Long
-    fun ffi_argon_core_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_i64(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_i64(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Long
-    fun ffi_argon_core_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_f32(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_f32(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Float
-    fun ffi_argon_core_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_f64(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_f64(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Double
-    fun ffi_argon_core_rust_future_poll_pointer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_pointer(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_pointer(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_pointer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Pointer
-    fun ffi_argon_core_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_rust_buffer(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_rust_buffer(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun ffi_argon_core_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_cancel_void(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_free_void(`handle`: Long,
-    ): Unit
-    fun ffi_argon_core_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_argon_core_checksum_method_argoncore_add_contact_with_aliases(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_add_recurring_bill(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_add_recurring_bill_with_display(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_add_user_card(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_analyze_message_with_llm_ru(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_cancel_pending_tx(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_compute_next_due_at(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_confirm_and_execute_tx(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_confirm_schedule_bill_proposal(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_core_info(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_create_transfer_proposal(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_create_transfer_proposal_by_contact_id(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_delete_all_models(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_delete_contact(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_delete_recurring_bill(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_delete_user_card(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_evaluate_deterministic_triggers(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_evaluate_voice_confirmation_phrase_ru(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_execute_voice_or_text_command(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_format_tiyin_ru(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_get_active_chat_feed(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_get_gbnf_ru_intent_grammar(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_get_gbnf_tool_call_grammar(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_get_monthly_spend_by_category(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_get_pending_tx(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_get_total_balance_tiyin(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_handle_chat_card_action(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_ingest_notification(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_ingest_notification_with_title(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_ingest_shared_text(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_inspect_card(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_list_card_transactions(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_list_contacts(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_list_models(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_list_network_events(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_list_recent_transactions(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_list_recurring_bills(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_list_user_cards(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_llm_attach_foreign(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_llm_load(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_llm_stats(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_llm_status(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_llm_unload(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_log_network_event(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_parse_command_tier0_ru(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_propose_command_ru(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_propose_command_with_llm_ru(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_propose_from_command_ru(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_record_incoming_transfer(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_register_confirmation_public_key(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_register_model(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_rephrase_chat_item_ru(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_set_default_card(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_speaker_delete_profile(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_speaker_enroll_add_sample(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_speaker_enroll_finish(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_speaker_profile_info(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_speaker_set_enforce_owner(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_speaker_verify(
-    ): Short
-    fun uniffi_argon_core_checksum_method_argoncore_wipe_all_data(
-    ): Short
-    fun uniffi_argon_core_checksum_constructor_argoncore_new(
-    ): Short
-    fun uniffi_argon_core_checksum_method_foreignllm_infer(
-    ): Short
-    fun ffi_argon_core_uniffi_contract_version(
+    external fun uniffi_argon_core_checksum_method_argoncore_add_recurring_bill(
     ): Int
-    
+    external fun uniffi_argon_core_checksum_method_argoncore_add_recurring_bill_with_display(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_add_user_card(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_analyze_message_with_llm_ru(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_build_external_payment_handoff(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_cancel_pending_tx(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_compute_next_due_at(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_confirm_and_execute_tx(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_confirm_and_handoff_tx(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_confirm_schedule_bill_proposal(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_confirm_transfer(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_core_info(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_create_transfer_proposal(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_create_transfer_proposal_by_contact_id(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_delete_all_models(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_delete_contact(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_delete_recurring_bill(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_delete_user_card(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_evaluate_deterministic_triggers(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_evaluate_voice_confirmation_phrase_ru(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_execute_voice_or_text_command(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_expire_stale_pending_transfers(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_format_tiyin_ru(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_get_active_chat_feed(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_get_gbnf_ru_intent_grammar(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_get_gbnf_tool_call_grammar(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_get_monthly_spend_by_category(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_get_pending_tx(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_get_rail_mode(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_get_total_balance_tiyin(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_get_wallet_snapshot(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_handle_chat_card_action(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_ingest_notification(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_ingest_notification_with_title(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_ingest_shared_text(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_inspect_card(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_list_card_transactions(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_list_contacts(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_list_models(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_list_network_events(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_list_recent_transactions(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_list_recurring_bills(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_list_user_cards(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_llm_attach_foreign(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_llm_load(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_llm_stats(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_llm_status(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_llm_unload(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_log_network_event(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_parse_command_tier0_ru(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_prepare_external_handoff(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_propose_command_ru(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_propose_command_with_llm_ru(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_propose_from_command_ru(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_reactivate_unexecuted_chat_items(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_reconcile_incoming_notification(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_record_incoming_transfer(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_register_biometric_confirmation_pubkey_hex(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_register_confirmation_public_key(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_register_model(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_rephrase_chat_item_ru(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_search_transactions(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_set_default_card(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_set_rail_mode(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_speaker_delete_profile(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_speaker_enroll_add_sample(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_speaker_enroll_finish(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_speaker_profile_info(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_speaker_set_enforce_owner(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_speaker_verify(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_supported_uzbek_banks(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_update_handoff_target_bank(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_argoncore_wipe_all_data(
+    ): Int
+    external fun uniffi_argon_core_checksum_constructor_argoncore_new(
+    ): Int
+    external fun uniffi_argon_core_checksum_method_foreignllm_infer(
+    ): Int
+    external fun ffi_argon_core_uniffi_contract_version(
+    ): Int
+
+        
 }
 
-private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
+internal object UniffiLib {
+    
+    // The Cleaner for the whole library
+    internal val CLEANER: UniffiCleaner by lazy {
+        UniffiCleaner.create()
+    }
+    
+
+    init {
+        Native.register(UniffiLib::class.java, findLibraryName(componentName = "argon_core"))
+        uniffiEnsureInitialized()
+        uniffiCallbackInterfaceForeignLlm.register(this)
+        
+    }
+
+    internal fun ensureInitialized() = Unit
+    external fun uniffi_argon_core_fn_clone_argoncore(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_argon_core_fn_free_argoncore(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_constructor_argoncore_new(`dbPath`: RustBuffer.ByValue,`encryptionKey`: RustBuffer.ByValue,`binsJson`: RustBuffer.ByValue,`notificationsJson`: RustBuffer.ByValue,`limitsJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_argon_core_fn_method_argoncore_active_payment_rail_kind(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_add_contact_with_aliases(`ptr`: Long,`displayName`: RustBuffer.ByValue,`rawCardPan`: RustBuffer.ByValue,`cardToken`: RustBuffer.ByValue,`aliasesRu`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_add_recurring_bill(`ptr`: Long,`title`: RustBuffer.ByValue,`category`: RustBuffer.ByValue,`recipientToken`: RustBuffer.ByValue,`expectedAmountTiyin`: Long,`dueDayOfMonth`: Int,`nextDueAt`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_add_recurring_bill_with_display(`ptr`: Long,`title`: RustBuffer.ByValue,`category`: RustBuffer.ByValue,`recipientDisplay`: RustBuffer.ByValue,`recipientToken`: RustBuffer.ByValue,`expectedAmountTiyin`: Long,`dueDayOfMonth`: Int,`nextDueAt`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_add_user_card(`ptr`: Long,`rawPanInput`: RustBuffer.ByValue,`initialBalanceTiyin`: Long,`isDefault`: Byte,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_analyze_message_with_llm_ru(`ptr`: Long,`sourceCardId`: RustBuffer.ByValue,`channel`: RustBuffer.ByValue,`senderLabel`: RustBuffer.ByValue,`messageText`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_build_external_payment_handoff(`ptr`: Long,`rail`: RustBuffer.ByValue,`confirmedTx`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_cancel_pending_tx(`ptr`: Long,`pendingTxId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_compute_next_due_at(`ptr`: Long,`dueDayOfMonth`: Int,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_argon_core_fn_method_argoncore_confirm_and_execute_tx(`ptr`: Long,`pendingTxId`: RustBuffer.ByValue,`authProof`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_confirm_and_handoff_tx(`ptr`: Long,`pendingTxId`: RustBuffer.ByValue,`targetBank`: RustBuffer.ByValue,`authProof`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_confirm_schedule_bill_proposal(`ptr`: Long,`title`: RustBuffer.ByValue,`category`: RustBuffer.ByValue,`recipientDisplay`: RustBuffer.ByValue,`recipientToken`: RustBuffer.ByValue,`expectedAmountTiyin`: Long,`dueDayOfMonth`: Int,`nextDueAt`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_confirm_transfer(`ptr`: Long,`pendingTxId`: RustBuffer.ByValue,`targetBank`: RustBuffer.ByValue,`authProof`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_core_info(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_create_transfer_proposal(`ptr`: Long,`sourceCardId`: RustBuffer.ByValue,`recipientQueryRu`: RustBuffer.ByValue,`amountTiyin`: Long,`rawSourceText`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_create_transfer_proposal_by_contact_id(`ptr`: Long,`sourceCardId`: RustBuffer.ByValue,`contactId`: RustBuffer.ByValue,`amountTiyin`: Long,`rawSourceText`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_delete_all_models(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_delete_contact(`ptr`: Long,`contactId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_delete_recurring_bill(`ptr`: Long,`billId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_delete_user_card(`ptr`: Long,`cardId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_evaluate_deterministic_triggers(`ptr`: Long,`defaultCardId`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_evaluate_voice_confirmation_phrase_ru(`ptr`: Long,`rawTranscriptRu`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_execute_voice_or_text_command(`ptr`: Long,`sourceCardId`: RustBuffer.ByValue,`rawCommandRu`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_expire_stale_pending_transfers(`ptr`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
+    ): Int
+    external fun uniffi_argon_core_fn_method_argoncore_format_tiyin_ru(`ptr`: Long,`amountTiyin`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_get_active_chat_feed(`ptr`: Long,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_get_gbnf_ru_intent_grammar(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_get_gbnf_tool_call_grammar(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_get_monthly_spend_by_category(`ptr`: Long,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_get_pending_tx(`ptr`: Long,`pendingTxId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_get_rail_mode(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_get_total_balance_tiyin(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_argon_core_fn_method_argoncore_get_wallet_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_handle_chat_card_action(`ptr`: Long,`defaultCardId`: RustBuffer.ByValue,`chatItemId`: RustBuffer.ByValue,`action`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_ingest_notification(`ptr`: Long,`sourcePackage`: RustBuffer.ByValue,`rawText`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_ingest_notification_with_title(`ptr`: Long,`sourcePackage`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`rawText`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_ingest_shared_text(`ptr`: Long,`rawText`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_inspect_card(`ptr`: Long,`rawInput`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_list_card_transactions(`ptr`: Long,`cardId`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_list_contacts(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_list_models(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_list_network_events(`ptr`: Long,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_list_recent_transactions(`ptr`: Long,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_list_recurring_bills(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_list_user_cards(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_llm_attach_foreign(`ptr`: Long,`backend`: Long,`modelId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_llm_load(`ptr`: Long,`modelPath`: RustBuffer.ByValue,`params`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_llm_stats(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_llm_status(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_llm_unload(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_log_network_event(`ptr`: Long,`host`: RustBuffer.ByValue,`purpose`: RustBuffer.ByValue,`bytes`: Long,`ts`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_parse_command_tier0_ru(`ptr`: Long,`rawCommandRu`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_prepare_external_handoff(`ptr`: Long,`pendingTxId`: RustBuffer.ByValue,`rail`: RustBuffer.ByValue,`authProof`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_propose_command_ru(`ptr`: Long,`sourceCardId`: RustBuffer.ByValue,`rawCommandRu`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_propose_command_with_llm_ru(`ptr`: Long,`sourceCardId`: RustBuffer.ByValue,`rawCommandRu`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_propose_from_command_ru(`ptr`: Long,`sourceCardId`: RustBuffer.ByValue,`rawCommandRu`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_reactivate_unexecuted_chat_items(`ptr`: Long,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): Int
+    external fun uniffi_argon_core_fn_method_argoncore_reconcile_incoming_notification(`ptr`: Long,`bank`: RustBuffer.ByValue,`amountUzs`: Long,`timestampMs`: Long,`rawHash`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_record_incoming_transfer(`ptr`: Long,`cardId`: RustBuffer.ByValue,`senderDisplay`: RustBuffer.ByValue,`amountTiyin`: Long,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_register_biometric_confirmation_pubkey_hex(`ptr`: Long,`pubkeyDerHex`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_register_confirmation_public_key(`ptr`: Long,`publicKeyDer`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_register_model(`ptr`: Long,`kind`: RustBuffer.ByValue,`modelId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`sha256`: RustBuffer.ByValue,`sizeBytes`: Long,`license`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_rephrase_chat_item_ru(`ptr`: Long,`chatItemId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_search_transactions(`ptr`: Long,`query`: RustBuffer.ByValue,`cardId`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_set_default_card(`ptr`: Long,`cardId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_set_rail_mode(`ptr`: Long,`mode`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_speaker_delete_profile(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_speaker_enroll_add_sample(`ptr`: Long,`embedding`: RustBuffer.ByValue,`modelId`: RustBuffer.ByValue,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_speaker_enroll_finish(`ptr`: Long,`nowTs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_speaker_profile_info(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_speaker_set_enforce_owner(`ptr`: Long,`enforce`: Byte,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_method_argoncore_speaker_verify(`ptr`: Long,`embedding`: RustBuffer.ByValue,`modelId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_supported_uzbek_banks(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_update_handoff_target_bank(`ptr`: Long,`pendingTxId`: RustBuffer.ByValue,`targetBank`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_argon_core_fn_method_argoncore_wipe_all_data(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_argon_core_fn_init_callback_vtable_foreignllm(`vtable`: UniffiVTableCallbackInterfaceForeignLlm,
+    ): Unit
+    external fun ffi_argon_core_rustbuffer_alloc(`size`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun ffi_argon_core_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun ffi_argon_core_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun ffi_argon_core_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun ffi_argon_core_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_cancel_u8(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_free_u8(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_complete_u8(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Int
+    external fun ffi_argon_core_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_cancel_i8(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_free_i8(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_complete_i8(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun ffi_argon_core_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_cancel_u16(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_free_u16(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_complete_u16(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Int
+    external fun ffi_argon_core_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_cancel_i16(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_free_i16(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_complete_i16(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Short
+    external fun ffi_argon_core_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_cancel_u32(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_free_u32(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_complete_u32(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Int
+    external fun ffi_argon_core_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_cancel_i32(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_free_i32(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_complete_i32(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Int
+    external fun ffi_argon_core_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_cancel_u64(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_free_u64(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_complete_u64(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Long
+    external fun ffi_argon_core_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_cancel_i64(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_free_i64(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_complete_i64(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Long
+    external fun ffi_argon_core_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_cancel_f32(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_free_f32(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_complete_f32(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Float
+    external fun ffi_argon_core_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_cancel_f64(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_free_f64(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_complete_f64(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Double
+    external fun ffi_argon_core_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_cancel_rust_buffer(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_free_rust_buffer(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun ffi_argon_core_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_cancel_void(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_free_void(`handle`: Long,
+    ): Unit
+    external fun ffi_argon_core_rust_future_complete_void(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+
+        
+}
+
+private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
     // Get the bindings contract version from our ComponentInterface
-    val bindings_contract_version = 26
+    val bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     val scaffolding_contract_version = lib.ffi_argon_core_uniffi_contract_version()
     if (bindings_contract_version != scaffolding_contract_version) {
         throw RuntimeException("UniFFI contract version mismatch: try cleaning and rebuilding your project")
     }
 }
-
 @Suppress("UNUSED_PARAMETER")
-private fun uniffiCheckApiChecksums(lib: UniffiLib) {
-    if (lib.uniffi_argon_core_checksum_method_argoncore_add_contact_with_aliases() != 2945.toShort()) {
+private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_active_payment_rail_kind() and 0xFFFF) != 47611) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_add_recurring_bill() != 9081.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_add_contact_with_aliases() and 0xFFFF) != 50366) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_add_recurring_bill_with_display() != 10134.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_add_recurring_bill() and 0xFFFF) != 53026) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_add_user_card() != 11489.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_add_recurring_bill_with_display() and 0xFFFF) != 19675) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_analyze_message_with_llm_ru() != 31396.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_add_user_card() and 0xFFFF) != 56209) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_cancel_pending_tx() != 30959.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_analyze_message_with_llm_ru() and 0xFFFF) != 23746) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_compute_next_due_at() != 7205.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_build_external_payment_handoff() and 0xFFFF) != 41948) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_confirm_and_execute_tx() != 39162.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_cancel_pending_tx() and 0xFFFF) != 21904) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_confirm_schedule_bill_proposal() != 21095.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_compute_next_due_at() and 0xFFFF) != 46890) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_core_info() != 62305.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_confirm_and_execute_tx() and 0xFFFF) != 23789) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_create_transfer_proposal() != 36660.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_confirm_and_handoff_tx() and 0xFFFF) != 9226) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_create_transfer_proposal_by_contact_id() != 45978.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_confirm_schedule_bill_proposal() and 0xFFFF) != 43305) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_delete_all_models() != 63469.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_confirm_transfer() and 0xFFFF) != 58720) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_delete_contact() != 49097.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_core_info() and 0xFFFF) != 57518) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_delete_recurring_bill() != 10431.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_create_transfer_proposal() and 0xFFFF) != 38714) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_delete_user_card() != 2768.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_create_transfer_proposal_by_contact_id() and 0xFFFF) != 41602) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_evaluate_deterministic_triggers() != 9143.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_delete_all_models() and 0xFFFF) != 7139) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_evaluate_voice_confirmation_phrase_ru() != 18084.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_delete_contact() and 0xFFFF) != 7230) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_execute_voice_or_text_command() != 48943.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_delete_recurring_bill() and 0xFFFF) != 39539) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_format_tiyin_ru() != 44998.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_delete_user_card() and 0xFFFF) != 39881) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_get_active_chat_feed() != 30878.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_evaluate_deterministic_triggers() and 0xFFFF) != 46945) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_get_gbnf_ru_intent_grammar() != 37987.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_evaluate_voice_confirmation_phrase_ru() and 0xFFFF) != 47757) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_get_gbnf_tool_call_grammar() != 5906.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_execute_voice_or_text_command() and 0xFFFF) != 21188) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_get_monthly_spend_by_category() != 26696.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_expire_stale_pending_transfers() and 0xFFFF) != 19269) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_get_pending_tx() != 26841.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_format_tiyin_ru() and 0xFFFF) != 10825) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_get_total_balance_tiyin() != 46957.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_get_active_chat_feed() and 0xFFFF) != 12181) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_handle_chat_card_action() != 43776.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_get_gbnf_ru_intent_grammar() and 0xFFFF) != 53876) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_ingest_notification() != 30156.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_get_gbnf_tool_call_grammar() and 0xFFFF) != 24825) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_ingest_notification_with_title() != 29711.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_get_monthly_spend_by_category() and 0xFFFF) != 54195) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_ingest_shared_text() != 8829.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_get_pending_tx() and 0xFFFF) != 53647) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_inspect_card() != 25817.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_get_rail_mode() and 0xFFFF) != 47109) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_list_card_transactions() != 54415.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_get_total_balance_tiyin() and 0xFFFF) != 6190) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_list_contacts() != 50421.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_get_wallet_snapshot() and 0xFFFF) != 45617) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_list_models() != 44502.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_handle_chat_card_action() and 0xFFFF) != 74) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_list_network_events() != 18497.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_ingest_notification() and 0xFFFF) != 31235) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_list_recent_transactions() != 51986.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_ingest_notification_with_title() and 0xFFFF) != 30246) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_list_recurring_bills() != 4988.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_ingest_shared_text() and 0xFFFF) != 13673) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_list_user_cards() != 17463.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_inspect_card() and 0xFFFF) != 5098) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_llm_attach_foreign() != 21045.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_list_card_transactions() and 0xFFFF) != 18733) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_llm_load() != 64889.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_list_contacts() and 0xFFFF) != 24839) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_llm_stats() != 64028.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_list_models() and 0xFFFF) != 59192) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_llm_status() != 39335.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_list_network_events() and 0xFFFF) != 30790) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_llm_unload() != 17961.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_list_recent_transactions() and 0xFFFF) != 10352) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_log_network_event() != 27029.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_list_recurring_bills() and 0xFFFF) != 45098) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_parse_command_tier0_ru() != 37509.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_list_user_cards() and 0xFFFF) != 14925) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_propose_command_ru() != 43625.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_llm_attach_foreign() and 0xFFFF) != 4173) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_propose_command_with_llm_ru() != 47737.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_llm_load() and 0xFFFF) != 25863) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_propose_from_command_ru() != 59713.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_llm_stats() and 0xFFFF) != 58554) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_record_incoming_transfer() != 30199.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_llm_status() and 0xFFFF) != 31529) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_register_confirmation_public_key() != 52209.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_llm_unload() and 0xFFFF) != 51615) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_register_model() != 6134.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_log_network_event() and 0xFFFF) != 54157) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_rephrase_chat_item_ru() != 41937.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_parse_command_tier0_ru() and 0xFFFF) != 24309) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_set_default_card() != 36414.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_prepare_external_handoff() and 0xFFFF) != 63537) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_speaker_delete_profile() != 53421.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_propose_command_ru() and 0xFFFF) != 2971) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_speaker_enroll_add_sample() != 52276.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_propose_command_with_llm_ru() and 0xFFFF) != 27241) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_speaker_enroll_finish() != 61613.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_propose_from_command_ru() and 0xFFFF) != 42322) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_speaker_profile_info() != 44655.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_reactivate_unexecuted_chat_items() and 0xFFFF) != 29371) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_speaker_set_enforce_owner() != 23955.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_reconcile_incoming_notification() and 0xFFFF) != 37149) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_speaker_verify() != 13903.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_record_incoming_transfer() and 0xFFFF) != 64871) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_argoncore_wipe_all_data() != 17683.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_register_biometric_confirmation_pubkey_hex() and 0xFFFF) != 55323) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_constructor_argoncore_new() != 4311.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_register_confirmation_public_key() and 0xFFFF) != 51501) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_argon_core_checksum_method_foreignllm_infer() != 25402.toShort()) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_register_model() and 0xFFFF) != 35890) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_rephrase_chat_item_ru() and 0xFFFF) != 45745) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_search_transactions() and 0xFFFF) != 16575) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_set_default_card() and 0xFFFF) != 32924) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_set_rail_mode() and 0xFFFF) != 5365) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_speaker_delete_profile() and 0xFFFF) != 53544) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_speaker_enroll_add_sample() and 0xFFFF) != 46848) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_speaker_enroll_finish() and 0xFFFF) != 32779) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_speaker_profile_info() and 0xFFFF) != 9379) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_speaker_set_enforce_owner() and 0xFFFF) != 22966) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_speaker_verify() and 0xFFFF) != 15697) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_supported_uzbek_banks() and 0xFFFF) != 45983) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_update_handoff_target_bank() and 0xFFFF) != 44764) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_wipe_all_data() and 0xFFFF) != 8770) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_constructor_argoncore_new() and 0xFFFF) != 23290) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_argon_core_checksum_method_foreignllm_infer() and 0xFFFF) != 24229) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+}
+
+/**
+ * @suppress
+ */
+public fun uniffiEnsureInitialized() {
+    // Call arbitrary methods on IntegrityCheckingUniffiLib and UniffiLib to ensure that
+    // their init blocks run. This ensures initialization across crates works as expected.
+    IntegrityCheckingUniffiLib.ensureInitialized()
+    UniffiLib.ensureInitialized()
 }
 
 // Async support
@@ -1463,8 +1470,33 @@ interface Disposable {
     fun destroy()
     companion object {
         fun destroy(vararg args: Any?) {
-            args.filterIsInstance<Disposable>()
-                .forEach(Disposable::destroy)
+            for (arg in args) {
+                when (arg) {
+                    is Disposable -> arg.destroy()
+                    is ArrayList<*> -> {
+                        for (idx in arg.indices) {
+                            val element = arg[idx]
+                            if (element is Disposable) {
+                                element.destroy()
+                            }
+                        }
+                    }
+                    is Map<*, *> -> {
+                        for (element in arg.values) {
+                            if (element is Disposable) {
+                                element.destroy()
+                            }
+                        }
+                    }
+                    is Iterable<*> -> {
+                        for (element in arg) {
+                            if (element is Disposable) {
+                                element.destroy()
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1485,11 +1517,117 @@ inline fun <T : Disposable?, R> T.use(block: (T) -> R) =
     }
 
 /** 
+ * Placeholder object used to signal that we're constructing an interface with a FFI handle.
+ *
+ * This is the first argument for interface constructors that input a raw handle. It exists is that
+ * so we can avoid signature conflicts when an interface has a regular constructor than inputs a
+ * Long.
+ *
+ * @suppress
+ * */
+object UniffiWithHandle
+
+/** 
  * Used to instantiate an interface without an actual pointer, for fakes in tests, mostly.
  *
  * @suppress
  * */
-object NoPointer
+object NoHandle// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+internal const val IDX_CALLBACK_FREE = 0
+// Callback return codes
+internal const val UNIFFI_CALLBACK_SUCCESS = 0
+internal const val UNIFFI_CALLBACK_ERROR = 1
+internal const val UNIFFI_CALLBACK_UNEXPECTED_ERROR = 2
+
+/**
+ * @suppress
+ */
+public abstract class FfiConverterCallbackInterface<CallbackInterface: Any>: FfiConverter<CallbackInterface, Long> {
+    internal val handleMap = UniffiHandleMap<CallbackInterface>()
+
+    internal fun drop(handle: Long) {
+        handleMap.remove(handle)
+    }
+
+    override fun lift(value: Long): CallbackInterface {
+        return handleMap.get(value)
+    }
+
+    override fun read(buf: ByteBuffer) = lift(buf.getLong())
+
+    override fun lower(value: CallbackInterface) = handleMap.insert(value)
+
+    override fun allocationSize(value: CallbackInterface) = 8UL
+
+    override fun write(value: CallbackInterface, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
+/**
+ * The cleaner interface for Object finalization code to run.
+ * This is the entry point to any implementation that we're using.
+ *
+ * The cleaner registers objects and returns cleanables, so now we are
+ * defining a `UniffiCleaner` with a `UniffiClenaer.Cleanable` to abstract the
+ * different implmentations available at compile time.
+ *
+ * @suppress
+ */
+interface UniffiCleaner {
+    interface Cleanable {
+        fun clean()
+    }
+
+    fun register(value: Any, cleanUpTask: Runnable): UniffiCleaner.Cleanable
+
+    companion object
+}
+
+// The fallback Jna cleaner, which is available for both Android, and the JVM.
+private class UniffiJnaCleaner : UniffiCleaner {
+    private val cleaner = com.sun.jna.internal.Cleaner.getCleaner()
+
+    override fun register(value: Any, cleanUpTask: Runnable): UniffiCleaner.Cleanable =
+        UniffiJnaCleanable(cleaner.register(value, cleanUpTask))
+}
+
+private class UniffiJnaCleanable(
+    private val cleanable: com.sun.jna.internal.Cleaner.Cleanable,
+) : UniffiCleaner.Cleanable {
+    override fun clean() = cleanable.clean()
+}
+
+
+// We decide at uniffi binding generation time whether we were
+// using Android or not.
+// There are further runtime checks to chose the correct implementation
+// of the cleaner.
+
+
+private fun UniffiCleaner.Companion.create(): UniffiCleaner =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        AndroidSystemCleaner()
+    } else {
+        UniffiJnaCleaner()
+    }
+
+// The SystemCleaner, available from API Level 33.
+// Some API Level 33 OSes do not support using it, so we require API Level 34.
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+private class AndroidSystemCleaner : UniffiCleaner {
+    val cleaner = android.system.SystemCleaner.cleaner()
+
+    override fun register(value: Any, cleanUpTask: Runnable): UniffiCleaner.Cleanable =
+        AndroidSystemCleanable(cleaner.register(value, cleanUpTask))
+}
+
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+private class AndroidSystemCleanable(
+    private val cleanable: java.lang.ref.Cleaner.Cleanable,
+) : UniffiCleaner.Cleanable {
+    override fun clean() = cleanable.clean()
+}
 
 /**
  * @suppress
@@ -1609,6 +1747,29 @@ public object FfiConverterFloat: FfiConverter<Float, Float> {
 /**
  * @suppress
  */
+public object FfiConverterDouble: FfiConverter<Double, Double> {
+    override fun lift(value: Double): Double {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Double {
+        return buf.getDouble()
+    }
+
+    override fun lower(value: Double): Double {
+        return value
+    }
+
+    override fun allocationSize(value: Double) = 8UL
+
+    override fun write(value: Double, buf: ByteBuffer) {
+        buf.putDouble(value)
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterBoolean: FfiConverter<Boolean, Byte> {
     override fun lift(value: Byte): Boolean {
         return value.toInt() != 0
@@ -1706,21 +1867,18 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 }
 
 
-// This template implements a class for working with a Rust struct via a Pointer/Arc<T>
+// This template implements a class for working with a Rust struct via a handle
 // to the live Rust struct on the other side of the FFI.
-//
-// Each instance implements core operations for working with the Rust `Arc<T>` and the
-// Kotlin Pointer to work with the live Rust struct on the other side of the FFI.
 //
 // There's some subtlety here, because we have to be careful not to operate on a Rust
 // struct after it has been dropped, and because we must expose a public API for freeing
 // theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
 //
-//   * Each instance holds an opaque pointer to the underlying Rust struct.
-//     Method calls need to read this pointer from the object's state and pass it in to
+//   * Each instance holds an opaque handle to the underlying Rust struct.
+//     Method calls need to read this handle from the object's state and pass it in to
 //     the Rust FFI.
 //
-//   * When an instance is no longer needed, its pointer should be passed to a
+//   * When an instance is no longer needed, its handle should be passed to a
 //     special destructor function provided by the Rust FFI, which will drop the
 //     underlying Rust struct.
 //
@@ -1745,13 +1903,13 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 //      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
 //         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
 //
-// If we try to implement this with mutual exclusion on access to the pointer, there is the
+// If we try to implement this with mutual exclusion on access to the handle, there is the
 // possibility of a race between a method call and a concurrent call to `destroy`:
 //
-//    * Thread A starts a method call, reads the value of the pointer, but is interrupted
-//      before it can pass the pointer over the FFI to Rust.
+//    * Thread A starts a method call, reads the value of the handle, but is interrupted
+//      before it can pass the handle over the FFI to Rust.
 //    * Thread B calls `destroy` and frees the underlying Rust struct.
-//    * Thread A resumes, passing the already-read pointer value to Rust and triggering
+//    * Thread A resumes, passing the already-read handle value to Rust and triggering
 //      a use-after-free.
 //
 // One possible solution would be to use a `ReadWriteLock`, with each method call taking
@@ -1805,72 +1963,11 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 
 
 /**
- * The cleaner interface for Object finalization code to run.
- * This is the entry point to any implementation that we're using.
- *
- * The cleaner registers objects and returns cleanables, so now we are
- * defining a `UniffiCleaner` with a `UniffiClenaer.Cleanable` to abstract the
- * different implmentations available at compile time.
- *
- * @suppress
- */
-interface UniffiCleaner {
-    interface Cleanable {
-        fun clean()
-    }
-
-    fun register(value: Any, cleanUpTask: Runnable): UniffiCleaner.Cleanable
-
-    companion object
-}
-
-// The fallback Jna cleaner, which is available for both Android, and the JVM.
-private class UniffiJnaCleaner : UniffiCleaner {
-    private val cleaner = com.sun.jna.internal.Cleaner.getCleaner()
-
-    override fun register(value: Any, cleanUpTask: Runnable): UniffiCleaner.Cleanable =
-        UniffiJnaCleanable(cleaner.register(value, cleanUpTask))
-}
-
-private class UniffiJnaCleanable(
-    private val cleanable: com.sun.jna.internal.Cleaner.Cleanable,
-) : UniffiCleaner.Cleanable {
-    override fun clean() = cleanable.clean()
-}
-
-// We decide at uniffi binding generation time whether we were
-// using Android or not.
-// There are further runtime checks to chose the correct implementation
-// of the cleaner.
-private fun UniffiCleaner.Companion.create(): UniffiCleaner =
-    try {
-        // For safety's sake: if the library hasn't been run in android_cleaner = true
-        // mode, but is being run on Android, then we still need to think about
-        // Android API versions.
-        // So we check if java.lang.ref.Cleaner is there, and use that…
-        java.lang.Class.forName("java.lang.ref.Cleaner")
-        JavaLangRefCleaner()
-    } catch (e: ClassNotFoundException) {
-        // … otherwise, fallback to the JNA cleaner.
-        UniffiJnaCleaner()
-    }
-
-private class JavaLangRefCleaner : UniffiCleaner {
-    val cleaner = java.lang.ref.Cleaner.create()
-
-    override fun register(value: Any, cleanUpTask: Runnable): UniffiCleaner.Cleanable =
-        JavaLangRefCleanable(cleaner.register(value, cleanUpTask))
-}
-
-private class JavaLangRefCleanable(
-    val cleanable: java.lang.ref.Cleaner.Cleanable
-) : UniffiCleaner.Cleanable {
-    override fun clean() = cleanable.clean()
-}
-/**
  * Потокобезопасный фасад UniFFI (proc-macro, без `.udl`) для вызова MVP-ядра Argon из Kotlin (Android).
  */
 public interface ArgonCoreInterface {
+    
+    fun `activePaymentRailKind`(): PaymentRailKind
     
     fun `addContactWithAliases`(`displayName`: kotlin.String, `rawCardPan`: kotlin.String, `cardToken`: kotlin.String, `aliasesRu`: List<kotlin.String>, `nowTs`: kotlin.Long): ContactRecord
     
@@ -1886,16 +1983,22 @@ public interface ArgonCoreInterface {
      */
     fun `analyzeMessageWithLlmRu`(`sourceCardId`: kotlin.String, `channel`: kotlin.String, `senderLabel`: kotlin.String, `messageText`: kotlin.String, `nowTs`: kotlin.Long): CommandProposal
     
+    fun `buildExternalPaymentHandoff`(`rail`: PaymentRailKind, `confirmedTx`: PendingTransaction): ExternalPaymentHandoffPayload
+    
     fun `cancelPendingTx`(`pendingTxId`: kotlin.String)
     
     fun `computeNextDueAt`(`dueDayOfMonth`: kotlin.Int, `nowTs`: kotlin.Long): kotlin.Long
     
     fun `confirmAndExecuteTx`(`pendingTxId`: kotlin.String, `authProof`: AuthProof, `nowTs`: kotlin.Long): TransactionReceipt
     
+    fun `confirmAndHandoffTx`(`pendingTxId`: kotlin.String, `targetBank`: kotlin.String?, `authProof`: AuthProof, `nowMs`: kotlin.Long): HandoffInstruction
+    
     /**
      * Сохраняет регулярный платёж ТОЛЬКО после явного нажатия кнопки подтверждения пользователем.
      */
     fun `confirmScheduleBillProposal`(`title`: kotlin.String, `category`: kotlin.String, `recipientDisplay`: kotlin.String, `recipientToken`: kotlin.String, `expectedAmountTiyin`: kotlin.Long, `dueDayOfMonth`: kotlin.Int, `nextDueAt`: kotlin.Long): RecurringBill
+    
+    fun `confirmTransfer`(`pendingTxId`: kotlin.String, `targetBank`: kotlin.String?, `authProof`: AuthProof, `nowMs`: kotlin.Long): ConfirmTransferOutcome
     
     fun `coreInfo`(): CoreInfo
     
@@ -1920,6 +2023,8 @@ public interface ArgonCoreInterface {
      */
     fun `executeVoiceOrTextCommand`(`sourceCardId`: kotlin.String, `rawCommandRu`: kotlin.String, `origin`: TxOrigin, `nowTs`: kotlin.Long): CommandExecutionOutcome
     
+    fun `expireStalePendingTransfers`(`nowMs`: kotlin.Long): kotlin.UInt
+    
     fun `formatTiyinRu`(`amountTiyin`: kotlin.Long): kotlin.String
     
     fun `getActiveChatFeed`(`nowTs`: kotlin.Long): List<ChatItem>
@@ -1932,7 +2037,11 @@ public interface ArgonCoreInterface {
     
     fun `getPendingTx`(`pendingTxId`: kotlin.String): PendingTransaction
     
+    fun `getRailMode`(): RailMode
+    
     fun `getTotalBalanceTiyin`(): kotlin.Long
+    
+    fun `getWalletSnapshot`(): WalletSnapshot
     
     fun `handleChatCardAction`(`defaultCardId`: kotlin.String, `chatItemId`: kotlin.String, `action`: ChatCardAction, `nowTs`: kotlin.Long): ChatActionOutcome
     
@@ -1972,6 +2081,8 @@ public interface ArgonCoreInterface {
     
     fun `parseCommandTier0Ru`(`rawCommandRu`: kotlin.String): ParsedCommandIntent
     
+    fun `prepareExternalHandoff`(`pendingTxId`: kotlin.String, `rail`: PaymentRailKind, `authProof`: AuthProof, `nowTs`: kotlin.Long): ExternalPaymentHandoffPayload
+    
     /**
      * Каскад Tier 0 -> Tier 1 LLM -> `CommandProposal` (§2.5, F4.3, F6.1, F6.4).
      * Инференс LLM выполняется под отдельным мьютексом `llm_state`, не блокируя `storage`.
@@ -1985,7 +2096,13 @@ public interface ArgonCoreInterface {
     
     fun `proposeFromCommandRu`(`sourceCardId`: kotlin.String, `rawCommandRu`: kotlin.String, `origin`: TxOrigin, `nowTs`: kotlin.Long): CommandExecutionOutcome
     
+    fun `reactivateUnexecutedChatItems`(`nowTs`: kotlin.Long): kotlin.UInt
+    
+    fun `reconcileIncomingNotification`(`bank`: kotlin.String, `amountUzs`: kotlin.Long, `timestampMs`: kotlin.Long, `rawHash`: kotlin.String): ReconcileResult
+    
     fun `recordIncomingTransfer`(`cardId`: kotlin.String, `senderDisplay`: kotlin.String, `amountTiyin`: kotlin.Long, `nowTs`: kotlin.Long): TransactionReceipt
+    
+    fun `registerBiometricConfirmationPubkeyHex`(`pubkeyDerHex`: kotlin.String)
     
     fun `registerConfirmationPublicKey`(`publicKeyDer`: kotlin.ByteArray)
     
@@ -1993,7 +2110,11 @@ public interface ArgonCoreInterface {
     
     fun `rephraseChatItemRu`(`chatItemId`: kotlin.String): kotlin.String
     
+    fun `searchTransactions`(`query`: kotlin.String, `cardId`: kotlin.String?, `limit`: kotlin.UInt): List<TransactionRecord>
+    
     fun `setDefaultCard`(`cardId`: kotlin.String): Card
+    
+    fun `setRailMode`(`mode`: RailMode)
     
     fun `speakerDeleteProfile`()
     
@@ -2007,6 +2128,10 @@ public interface ArgonCoreInterface {
     
     fun `speakerVerify`(`embedding`: List<kotlin.Float>, `modelId`: kotlin.String): SpeakerDecision
     
+    fun `supportedUzbekBanks`(): List<UzbekBankApp>
+    
+    fun `updateHandoffTargetBank`(`pendingTxId`: kotlin.String, `targetBank`: kotlin.String): HandoffInstruction
+    
     fun `wipeAllData`()
     
     companion object
@@ -2015,36 +2140,54 @@ public interface ArgonCoreInterface {
 /**
  * Потокобезопасный фасад UniFFI (proc-macro, без `.udl`) для вызова MVP-ядра Argon из Kotlin (Android).
  */
-open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
+open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface
+{
 
-    constructor(pointer: Pointer) {
-        this.pointer = pointer
-        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    @Suppress("UNUSED_PARAMETER")
+    /**
+     * @suppress
+     */
+    constructor(withHandle: UniffiWithHandle, handle: Long) {
+        this.handle = handle
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(handle))
     }
 
     /**
+     * @suppress
+     *
      * This constructor can be used to instantiate a fake object. Only used for tests. Any
      * attempt to actually use an object constructed this way will fail as there is no
      * connected Rust object.
      */
     @Suppress("UNUSED_PARAMETER")
-    constructor(noPointer: NoPointer) {
-        this.pointer = null
-        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    constructor(noHandle: NoHandle) {
+        this.handle = 0
+        this.cleanable = null
     }
     constructor(`dbPath`: kotlin.String, `encryptionKey`: kotlin.ByteArray, `binsJson`: kotlin.String, `notificationsJson`: kotlin.String, `limitsJson`: kotlin.String) :
-        this(
+        this(UniffiWithHandle, 
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_constructor_argoncore_new(
-        FfiConverterString.lower(`dbPath`),FfiConverterByteArray.lower(`encryptionKey`),FfiConverterString.lower(`binsJson`),FfiConverterString.lower(`notificationsJson`),FfiConverterString.lower(`limitsJson`),_status)
+    UniffiLib.uniffi_argon_core_fn_constructor_argoncore_new(
+    
+        
+        FfiConverterString.lower(`dbPath`),
+        FfiConverterByteArray.lower(`encryptionKey`),
+        FfiConverterString.lower(`binsJson`),
+        FfiConverterString.lower(`notificationsJson`),
+        FfiConverterString.lower(`limitsJson`),_status)
 }
     )
 
-    protected val pointer: Pointer?
-    protected val cleanable: UniffiCleaner.Cleanable
+    protected val handle: Long
+    protected val cleanable: UniffiCleaner.Cleanable?
 
     private val wasDestroyed = AtomicBoolean(false)
     private val callCounter = AtomicLong(1)
+
+    /**
+     * Whether the current object has been destroyed and its reference is gone in the Rust side.
+     */
+    val uniffiIsDestroyed: Boolean get() = wasDestroyed.get()
 
     override fun destroy() {
         // Only allow a single call to this method.
@@ -2052,7 +2195,7 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
         if (this.wasDestroyed.compareAndSet(false, true)) {
             // This decrement always matches the initial count of 1 given at creation time.
             if (this.callCounter.decrementAndGet() == 0L) {
-                cleanable.clean()
+                cleanable?.clean()
             }
         }
     }
@@ -2062,7 +2205,7 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
         this.destroy()
     }
 
-    internal inline fun <R> callWithPointer(block: (ptr: Pointer) -> R): R {
+    internal inline fun <R> callWithHandle(block: (handle: Long) -> R): R {
         // Check and increment the call counter, to keep the object alive.
         // This needs a compare-and-set retry loop in case of concurrent updates.
         do {
@@ -2074,42 +2217,74 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
                 throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
             }
         } while (! this.callCounter.compareAndSet(c, c + 1L))
-        // Now we can safely do the method call without the pointer being freed concurrently.
+        // Now we can safely do the method call without the handle being freed concurrently.
         try {
-            return block(this.uniffiClonePointer())
+            return block(this.uniffiCloneHandle())
         } finally {
             // This decrement always matches the increment we performed above.
             if (this.callCounter.decrementAndGet() == 0L) {
-                cleanable.clean()
+                cleanable?.clean()
             }
         }
     }
 
     // Use a static inner class instead of a closure so as not to accidentally
     // capture `this` as part of the cleanable's action.
-    private class UniffiCleanAction(private val pointer: Pointer?) : Runnable {
+    private class UniffiCleanAction(private val handle: Long) : Runnable {
         override fun run() {
-            pointer?.let { ptr ->
-                uniffiRustCall { status ->
-                    UniffiLib.INSTANCE.uniffi_argon_core_fn_free_argoncore(ptr, status)
-                }
+            if (handle == 0.toLong()) {
+                // Fake object created with `NoHandle`, don't try to free.
+                return;
+            }
+            uniffiRustCall { status ->
+                UniffiLib.uniffi_argon_core_fn_free_argoncore(handle, status)
             }
         }
     }
 
-    fun uniffiClonePointer(): Pointer {
+    /**
+     * @suppress
+     */
+    fun uniffiCloneHandle(): Long {
+        if (handle == 0.toLong()) {
+            throw InternalException("uniffiCloneHandle() called on NoHandle object");
+        }
         return uniffiRustCall() { status ->
-            UniffiLib.INSTANCE.uniffi_argon_core_fn_clone_argoncore(pointer!!, status)
+            UniffiLib.uniffi_argon_core_fn_clone_argoncore(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
+
+    override fun `activePaymentRailKind`(): PaymentRailKind {
+            return FfiConverterTypePaymentRailKind.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_active_payment_rail_kind(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
 
     
     @Throws(CoreException::class)override fun `addContactWithAliases`(`displayName`: kotlin.String, `rawCardPan`: kotlin.String, `cardToken`: kotlin.String, `aliasesRu`: List<kotlin.String>, `nowTs`: kotlin.Long): ContactRecord {
             return FfiConverterTypeContactRecord.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_add_contact_with_aliases(
-        it, FfiConverterString.lower(`displayName`),FfiConverterString.lower(`rawCardPan`),FfiConverterString.lower(`cardToken`),FfiConverterSequenceString.lower(`aliasesRu`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_add_contact_with_aliases(
+        it,
+        
+        FfiConverterString.lower(`displayName`),
+        FfiConverterString.lower(`rawCardPan`),
+        FfiConverterString.lower(`cardToken`),
+        FfiConverterSequenceString.lower(`aliasesRu`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2119,10 +2294,17 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `addRecurringBill`(`title`: kotlin.String, `category`: kotlin.String, `recipientToken`: kotlin.String, `expectedAmountTiyin`: kotlin.Long, `dueDayOfMonth`: kotlin.Int, `nextDueAt`: kotlin.Long): RecurringBill {
             return FfiConverterTypeRecurringBill.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_add_recurring_bill(
-        it, FfiConverterString.lower(`title`),FfiConverterString.lower(`category`),FfiConverterString.lower(`recipientToken`),FfiConverterLong.lower(`expectedAmountTiyin`),FfiConverterInt.lower(`dueDayOfMonth`),FfiConverterLong.lower(`nextDueAt`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_add_recurring_bill(
+        it,
+        
+        FfiConverterString.lower(`title`),
+        FfiConverterString.lower(`category`),
+        FfiConverterString.lower(`recipientToken`),
+        FfiConverterLong.lower(`expectedAmountTiyin`),
+        FfiConverterInt.lower(`dueDayOfMonth`),
+        FfiConverterLong.lower(`nextDueAt`),_status)
 }
     }
     )
@@ -2132,10 +2314,18 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `addRecurringBillWithDisplay`(`title`: kotlin.String, `category`: kotlin.String, `recipientDisplay`: kotlin.String, `recipientToken`: kotlin.String, `expectedAmountTiyin`: kotlin.Long, `dueDayOfMonth`: kotlin.Int, `nextDueAt`: kotlin.Long): RecurringBill {
             return FfiConverterTypeRecurringBill.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_add_recurring_bill_with_display(
-        it, FfiConverterString.lower(`title`),FfiConverterString.lower(`category`),FfiConverterString.lower(`recipientDisplay`),FfiConverterString.lower(`recipientToken`),FfiConverterLong.lower(`expectedAmountTiyin`),FfiConverterInt.lower(`dueDayOfMonth`),FfiConverterLong.lower(`nextDueAt`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_add_recurring_bill_with_display(
+        it,
+        
+        FfiConverterString.lower(`title`),
+        FfiConverterString.lower(`category`),
+        FfiConverterString.lower(`recipientDisplay`),
+        FfiConverterString.lower(`recipientToken`),
+        FfiConverterLong.lower(`expectedAmountTiyin`),
+        FfiConverterInt.lower(`dueDayOfMonth`),
+        FfiConverterLong.lower(`nextDueAt`),_status)
 }
     }
     )
@@ -2145,10 +2335,15 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `addUserCard`(`rawPanInput`: kotlin.String, `initialBalanceTiyin`: kotlin.Long, `isDefault`: kotlin.Boolean, `nowTs`: kotlin.Long): Card {
             return FfiConverterTypeCard.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_add_user_card(
-        it, FfiConverterString.lower(`rawPanInput`),FfiConverterLong.lower(`initialBalanceTiyin`),FfiConverterBoolean.lower(`isDefault`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_add_user_card(
+        it,
+        
+        FfiConverterString.lower(`rawPanInput`),
+        FfiConverterLong.lower(`initialBalanceTiyin`),
+        FfiConverterBoolean.lower(`isDefault`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2162,10 +2357,32 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
      */
     @Throws(CoreException::class)override fun `analyzeMessageWithLlmRu`(`sourceCardId`: kotlin.String, `channel`: kotlin.String, `senderLabel`: kotlin.String, `messageText`: kotlin.String, `nowTs`: kotlin.Long): CommandProposal {
             return FfiConverterTypeCommandProposal.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_analyze_message_with_llm_ru(
-        it, FfiConverterString.lower(`sourceCardId`),FfiConverterString.lower(`channel`),FfiConverterString.lower(`senderLabel`),FfiConverterString.lower(`messageText`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_analyze_message_with_llm_ru(
+        it,
+        
+        FfiConverterString.lower(`sourceCardId`),
+        FfiConverterString.lower(`channel`),
+        FfiConverterString.lower(`senderLabel`),
+        FfiConverterString.lower(`messageText`),
+        FfiConverterLong.lower(`nowTs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(CoreException::class)override fun `buildExternalPaymentHandoff`(`rail`: PaymentRailKind, `confirmedTx`: PendingTransaction): ExternalPaymentHandoffPayload {
+            return FfiConverterTypeExternalPaymentHandoffPayload.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_build_external_payment_handoff(
+        it,
+        
+        FfiConverterTypePaymentRailKind.lower(`rail`),
+        FfiConverterTypePendingTransaction.lower(`confirmedTx`),_status)
 }
     }
     )
@@ -2175,10 +2392,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `cancelPendingTx`(`pendingTxId`: kotlin.String)
         = 
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_cancel_pending_tx(
-        it, FfiConverterString.lower(`pendingTxId`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_cancel_pending_tx(
+        it,
+        
+        FfiConverterString.lower(`pendingTxId`),_status)
 }
     }
     
@@ -2187,10 +2406,13 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `computeNextDueAt`(`dueDayOfMonth`: kotlin.Int, `nowTs`: kotlin.Long): kotlin.Long {
             return FfiConverterLong.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_compute_next_due_at(
-        it, FfiConverterInt.lower(`dueDayOfMonth`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_compute_next_due_at(
+        it,
+        
+        FfiConverterInt.lower(`dueDayOfMonth`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2200,10 +2422,32 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `confirmAndExecuteTx`(`pendingTxId`: kotlin.String, `authProof`: AuthProof, `nowTs`: kotlin.Long): TransactionReceipt {
             return FfiConverterTypeTransactionReceipt.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_confirm_and_execute_tx(
-        it, FfiConverterString.lower(`pendingTxId`),FfiConverterTypeAuthProof.lower(`authProof`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_confirm_and_execute_tx(
+        it,
+        
+        FfiConverterString.lower(`pendingTxId`),
+        FfiConverterTypeAuthProof.lower(`authProof`),
+        FfiConverterLong.lower(`nowTs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(CoreException::class)override fun `confirmAndHandoffTx`(`pendingTxId`: kotlin.String, `targetBank`: kotlin.String?, `authProof`: AuthProof, `nowMs`: kotlin.Long): HandoffInstruction {
+            return FfiConverterTypeHandoffInstruction.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_confirm_and_handoff_tx(
+        it,
+        
+        FfiConverterString.lower(`pendingTxId`),
+        FfiConverterOptionalString.lower(`targetBank`),
+        FfiConverterTypeAuthProof.lower(`authProof`),
+        FfiConverterLong.lower(`nowMs`),_status)
 }
     }
     )
@@ -2216,10 +2460,36 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
      */
     @Throws(CoreException::class)override fun `confirmScheduleBillProposal`(`title`: kotlin.String, `category`: kotlin.String, `recipientDisplay`: kotlin.String, `recipientToken`: kotlin.String, `expectedAmountTiyin`: kotlin.Long, `dueDayOfMonth`: kotlin.Int, `nextDueAt`: kotlin.Long): RecurringBill {
             return FfiConverterTypeRecurringBill.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_confirm_schedule_bill_proposal(
-        it, FfiConverterString.lower(`title`),FfiConverterString.lower(`category`),FfiConverterString.lower(`recipientDisplay`),FfiConverterString.lower(`recipientToken`),FfiConverterLong.lower(`expectedAmountTiyin`),FfiConverterInt.lower(`dueDayOfMonth`),FfiConverterLong.lower(`nextDueAt`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_confirm_schedule_bill_proposal(
+        it,
+        
+        FfiConverterString.lower(`title`),
+        FfiConverterString.lower(`category`),
+        FfiConverterString.lower(`recipientDisplay`),
+        FfiConverterString.lower(`recipientToken`),
+        FfiConverterLong.lower(`expectedAmountTiyin`),
+        FfiConverterInt.lower(`dueDayOfMonth`),
+        FfiConverterLong.lower(`nextDueAt`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(CoreException::class)override fun `confirmTransfer`(`pendingTxId`: kotlin.String, `targetBank`: kotlin.String?, `authProof`: AuthProof, `nowMs`: kotlin.Long): ConfirmTransferOutcome {
+            return FfiConverterTypeConfirmTransferOutcome.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_confirm_transfer(
+        it,
+        
+        FfiConverterString.lower(`pendingTxId`),
+        FfiConverterOptionalString.lower(`targetBank`),
+        FfiConverterTypeAuthProof.lower(`authProof`),
+        FfiConverterLong.lower(`nowMs`),_status)
 }
     }
     )
@@ -2228,10 +2498,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
 
     override fun `coreInfo`(): CoreInfo {
             return FfiConverterTypeCoreInfo.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_core_info(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_core_info(
+        it,
+        _status)
 }
     }
     )
@@ -2241,10 +2512,17 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `createTransferProposal`(`sourceCardId`: kotlin.String, `recipientQueryRu`: kotlin.String, `amountTiyin`: kotlin.Long, `rawSourceText`: kotlin.String, `origin`: TxOrigin, `nowTs`: kotlin.Long): PendingTransaction {
             return FfiConverterTypePendingTransaction.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_create_transfer_proposal(
-        it, FfiConverterString.lower(`sourceCardId`),FfiConverterString.lower(`recipientQueryRu`),FfiConverterLong.lower(`amountTiyin`),FfiConverterString.lower(`rawSourceText`),FfiConverterTypeTxOrigin.lower(`origin`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_create_transfer_proposal(
+        it,
+        
+        FfiConverterString.lower(`sourceCardId`),
+        FfiConverterString.lower(`recipientQueryRu`),
+        FfiConverterLong.lower(`amountTiyin`),
+        FfiConverterString.lower(`rawSourceText`),
+        FfiConverterTypeTxOrigin.lower(`origin`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2254,10 +2532,17 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `createTransferProposalByContactId`(`sourceCardId`: kotlin.String, `contactId`: kotlin.String, `amountTiyin`: kotlin.Long, `rawSourceText`: kotlin.String, `origin`: TxOrigin, `nowTs`: kotlin.Long): PendingTransaction {
             return FfiConverterTypePendingTransaction.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_create_transfer_proposal_by_contact_id(
-        it, FfiConverterString.lower(`sourceCardId`),FfiConverterString.lower(`contactId`),FfiConverterLong.lower(`amountTiyin`),FfiConverterString.lower(`rawSourceText`),FfiConverterTypeTxOrigin.lower(`origin`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_create_transfer_proposal_by_contact_id(
+        it,
+        
+        FfiConverterString.lower(`sourceCardId`),
+        FfiConverterString.lower(`contactId`),
+        FfiConverterLong.lower(`amountTiyin`),
+        FfiConverterString.lower(`rawSourceText`),
+        FfiConverterTypeTxOrigin.lower(`origin`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2267,10 +2552,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `deleteAllModels`()
         = 
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_delete_all_models(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_delete_all_models(
+        it,
+        _status)
 }
     }
     
@@ -2279,10 +2565,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `deleteContact`(`contactId`: kotlin.String)
         = 
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_delete_contact(
-        it, FfiConverterString.lower(`contactId`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_delete_contact(
+        it,
+        
+        FfiConverterString.lower(`contactId`),_status)
 }
     }
     
@@ -2291,10 +2579,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `deleteRecurringBill`(`billId`: kotlin.String)
         = 
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_delete_recurring_bill(
-        it, FfiConverterString.lower(`billId`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_delete_recurring_bill(
+        it,
+        
+        FfiConverterString.lower(`billId`),_status)
 }
     }
     
@@ -2303,10 +2593,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `deleteUserCard`(`cardId`: kotlin.String)
         = 
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_delete_user_card(
-        it, FfiConverterString.lower(`cardId`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_delete_user_card(
+        it,
+        
+        FfiConverterString.lower(`cardId`),_status)
 }
     }
     
@@ -2315,10 +2607,13 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `evaluateDeterministicTriggers`(`defaultCardId`: kotlin.String, `nowTs`: kotlin.Long): List<ChatItem> {
             return FfiConverterSequenceTypeChatItem.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_evaluate_deterministic_triggers(
-        it, FfiConverterString.lower(`defaultCardId`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_evaluate_deterministic_triggers(
+        it,
+        
+        FfiConverterString.lower(`defaultCardId`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2327,10 +2622,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
 
     override fun `evaluateVoiceConfirmationPhraseRu`(`rawTranscriptRu`: kotlin.String): VoiceConfirmationDecision {
             return FfiConverterTypeVoiceConfirmationDecision.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_evaluate_voice_confirmation_phrase_ru(
-        it, FfiConverterString.lower(`rawTranscriptRu`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_evaluate_voice_confirmation_phrase_ru(
+        it,
+        
+        FfiConverterString.lower(`rawTranscriptRu`),_status)
 }
     }
     )
@@ -2343,10 +2640,30 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
      */
     @Throws(CoreException::class)override fun `executeVoiceOrTextCommand`(`sourceCardId`: kotlin.String, `rawCommandRu`: kotlin.String, `origin`: TxOrigin, `nowTs`: kotlin.Long): CommandExecutionOutcome {
             return FfiConverterTypeCommandExecutionOutcome.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_execute_voice_or_text_command(
-        it, FfiConverterString.lower(`sourceCardId`),FfiConverterString.lower(`rawCommandRu`),FfiConverterTypeTxOrigin.lower(`origin`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_execute_voice_or_text_command(
+        it,
+        
+        FfiConverterString.lower(`sourceCardId`),
+        FfiConverterString.lower(`rawCommandRu`),
+        FfiConverterTypeTxOrigin.lower(`origin`),
+        FfiConverterLong.lower(`nowTs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(CoreException::class)override fun `expireStalePendingTransfers`(`nowMs`: kotlin.Long): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_expire_stale_pending_transfers(
+        it,
+        
+        FfiConverterLong.lower(`nowMs`),_status)
 }
     }
     )
@@ -2355,10 +2672,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
 
     override fun `formatTiyinRu`(`amountTiyin`: kotlin.Long): kotlin.String {
             return FfiConverterString.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_format_tiyin_ru(
-        it, FfiConverterLong.lower(`amountTiyin`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_format_tiyin_ru(
+        it,
+        
+        FfiConverterLong.lower(`amountTiyin`),_status)
 }
     }
     )
@@ -2368,10 +2687,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `getActiveChatFeed`(`nowTs`: kotlin.Long): List<ChatItem> {
             return FfiConverterSequenceTypeChatItem.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_get_active_chat_feed(
-        it, FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_get_active_chat_feed(
+        it,
+        
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2380,10 +2701,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
 
     override fun `getGbnfRuIntentGrammar`(): kotlin.String {
             return FfiConverterString.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_get_gbnf_ru_intent_grammar(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_get_gbnf_ru_intent_grammar(
+        it,
+        _status)
 }
     }
     )
@@ -2392,10 +2714,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
 
     override fun `getGbnfToolCallGrammar`(): kotlin.String {
             return FfiConverterString.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_get_gbnf_tool_call_grammar(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_get_gbnf_tool_call_grammar(
+        it,
+        _status)
 }
     }
     )
@@ -2405,10 +2728,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `getMonthlySpendByCategory`(`nowTs`: kotlin.Long): List<CategorySpendSummary> {
             return FfiConverterSequenceTypeCategorySpendSummary.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_get_monthly_spend_by_category(
-        it, FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_get_monthly_spend_by_category(
+        it,
+        
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2418,10 +2743,26 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `getPendingTx`(`pendingTxId`: kotlin.String): PendingTransaction {
             return FfiConverterTypePendingTransaction.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_get_pending_tx(
-        it, FfiConverterString.lower(`pendingTxId`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_get_pending_tx(
+        it,
+        
+        FfiConverterString.lower(`pendingTxId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(CoreException::class)override fun `getRailMode`(): RailMode {
+            return FfiConverterTypeRailMode.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_get_rail_mode(
+        it,
+        _status)
 }
     }
     )
@@ -2431,10 +2772,25 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `getTotalBalanceTiyin`(): kotlin.Long {
             return FfiConverterLong.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_get_total_balance_tiyin(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_get_total_balance_tiyin(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(CoreException::class)override fun `getWalletSnapshot`(): WalletSnapshot {
+            return FfiConverterTypeWalletSnapshot.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_get_wallet_snapshot(
+        it,
+        _status)
 }
     }
     )
@@ -2444,10 +2800,15 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `handleChatCardAction`(`defaultCardId`: kotlin.String, `chatItemId`: kotlin.String, `action`: ChatCardAction, `nowTs`: kotlin.Long): ChatActionOutcome {
             return FfiConverterTypeChatActionOutcome.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_handle_chat_card_action(
-        it, FfiConverterString.lower(`defaultCardId`),FfiConverterString.lower(`chatItemId`),FfiConverterTypeChatCardAction.lower(`action`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_handle_chat_card_action(
+        it,
+        
+        FfiConverterString.lower(`defaultCardId`),
+        FfiConverterString.lower(`chatItemId`),
+        FfiConverterTypeChatCardAction.lower(`action`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2457,10 +2818,14 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `ingestNotification`(`sourcePackage`: kotlin.String, `rawText`: kotlin.String, `timestamp`: kotlin.Long): IngestOutcome {
             return FfiConverterTypeIngestOutcome.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_ingest_notification(
-        it, FfiConverterString.lower(`sourcePackage`),FfiConverterString.lower(`rawText`),FfiConverterLong.lower(`timestamp`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_ingest_notification(
+        it,
+        
+        FfiConverterString.lower(`sourcePackage`),
+        FfiConverterString.lower(`rawText`),
+        FfiConverterLong.lower(`timestamp`),_status)
 }
     }
     )
@@ -2470,10 +2835,15 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `ingestNotificationWithTitle`(`sourcePackage`: kotlin.String, `title`: kotlin.String?, `rawText`: kotlin.String, `timestamp`: kotlin.Long): IngestOutcome {
             return FfiConverterTypeIngestOutcome.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_ingest_notification_with_title(
-        it, FfiConverterString.lower(`sourcePackage`),FfiConverterOptionalString.lower(`title`),FfiConverterString.lower(`rawText`),FfiConverterLong.lower(`timestamp`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_ingest_notification_with_title(
+        it,
+        
+        FfiConverterString.lower(`sourcePackage`),
+        FfiConverterOptionalString.lower(`title`),
+        FfiConverterString.lower(`rawText`),
+        FfiConverterLong.lower(`timestamp`),_status)
 }
     }
     )
@@ -2483,10 +2853,13 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `ingestSharedText`(`rawText`: kotlin.String, `timestamp`: kotlin.Long): IngestOutcome {
             return FfiConverterTypeIngestOutcome.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_ingest_shared_text(
-        it, FfiConverterString.lower(`rawText`),FfiConverterLong.lower(`timestamp`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_ingest_shared_text(
+        it,
+        
+        FfiConverterString.lower(`rawText`),
+        FfiConverterLong.lower(`timestamp`),_status)
 }
     }
     )
@@ -2495,10 +2868,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
 
     override fun `inspectCard`(`rawInput`: kotlin.String): CardInspectionResult {
             return FfiConverterTypeCardInspectionResult.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_inspect_card(
-        it, FfiConverterString.lower(`rawInput`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_inspect_card(
+        it,
+        
+        FfiConverterString.lower(`rawInput`),_status)
 }
     }
     )
@@ -2508,10 +2883,13 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `listCardTransactions`(`cardId`: kotlin.String, `limit`: kotlin.UInt): List<TransactionRecord> {
             return FfiConverterSequenceTypeTransactionRecord.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_list_card_transactions(
-        it, FfiConverterString.lower(`cardId`),FfiConverterUInt.lower(`limit`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_list_card_transactions(
+        it,
+        
+        FfiConverterString.lower(`cardId`),
+        FfiConverterUInt.lower(`limit`),_status)
 }
     }
     )
@@ -2521,10 +2899,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `listContacts`(): List<ContactRecord> {
             return FfiConverterSequenceTypeContactRecord.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_list_contacts(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_list_contacts(
+        it,
+        _status)
 }
     }
     )
@@ -2534,10 +2913,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `listModels`(): List<ModelRecord> {
             return FfiConverterSequenceTypeModelRecord.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_list_models(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_list_models(
+        it,
+        _status)
 }
     }
     )
@@ -2547,10 +2927,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `listNetworkEvents`(`limit`: kotlin.UInt): List<NetworkEvent> {
             return FfiConverterSequenceTypeNetworkEvent.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_list_network_events(
-        it, FfiConverterUInt.lower(`limit`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_list_network_events(
+        it,
+        
+        FfiConverterUInt.lower(`limit`),_status)
 }
     }
     )
@@ -2560,10 +2942,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `listRecentTransactions`(`limit`: kotlin.UInt): List<TransactionRecord> {
             return FfiConverterSequenceTypeTransactionRecord.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_list_recent_transactions(
-        it, FfiConverterUInt.lower(`limit`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_list_recent_transactions(
+        it,
+        
+        FfiConverterUInt.lower(`limit`),_status)
 }
     }
     )
@@ -2573,10 +2957,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `listRecurringBills`(): List<RecurringBill> {
             return FfiConverterSequenceTypeRecurringBill.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_list_recurring_bills(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_list_recurring_bills(
+        it,
+        _status)
 }
     }
     )
@@ -2586,10 +2971,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `listUserCards`(): List<Card> {
             return FfiConverterSequenceTypeCard.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_list_user_cards(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_list_user_cards(
+        it,
+        _status)
 }
     }
     )
@@ -2598,10 +2984,13 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
 
     override fun `llmAttachForeign`(`backend`: ForeignLlm, `modelId`: kotlin.String)
         = 
-    callWithPointer {
+    callWithHandle {
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_llm_attach_foreign(
-        it, FfiConverterTypeForeignLlm.lower(`backend`),FfiConverterString.lower(`modelId`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_llm_attach_foreign(
+        it,
+        
+        FfiConverterTypeForeignLlm.lower(`backend`),
+        FfiConverterString.lower(`modelId`),_status)
 }
     }
     
@@ -2610,10 +2999,13 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `llmLoad`(`modelPath`: kotlin.String, `params`: LlmParams): LlmInfo {
             return FfiConverterTypeLlmInfo.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_llm_load(
-        it, FfiConverterString.lower(`modelPath`),FfiConverterTypeLlmParams.lower(`params`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_llm_load(
+        it,
+        
+        FfiConverterString.lower(`modelPath`),
+        FfiConverterTypeLlmParams.lower(`params`),_status)
 }
     }
     )
@@ -2622,10 +3014,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
 
     override fun `llmStats`(): LlmRuntimeStats? {
             return FfiConverterOptionalTypeLlmRuntimeStats.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_llm_stats(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_llm_stats(
+        it,
+        _status)
 }
     }
     )
@@ -2634,10 +3027,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
 
     override fun `llmStatus`(): LlmStatus {
             return FfiConverterTypeLlmStatus.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_llm_status(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_llm_status(
+        it,
+        _status)
 }
     }
     )
@@ -2646,10 +3040,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
 
     override fun `llmUnload`()
         = 
-    callWithPointer {
+    callWithHandle {
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_llm_unload(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_llm_unload(
+        it,
+        _status)
 }
     }
     
@@ -2658,10 +3053,15 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `logNetworkEvent`(`host`: kotlin.String, `purpose`: kotlin.String, `bytes`: kotlin.Long, `ts`: kotlin.Long)
         = 
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_log_network_event(
-        it, FfiConverterString.lower(`host`),FfiConverterString.lower(`purpose`),FfiConverterLong.lower(`bytes`),FfiConverterLong.lower(`ts`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_log_network_event(
+        it,
+        
+        FfiConverterString.lower(`host`),
+        FfiConverterString.lower(`purpose`),
+        FfiConverterLong.lower(`bytes`),
+        FfiConverterLong.lower(`ts`),_status)
 }
     }
     
@@ -2670,10 +3070,30 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `parseCommandTier0Ru`(`rawCommandRu`: kotlin.String): ParsedCommandIntent {
             return FfiConverterTypeParsedCommandIntent.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_parse_command_tier0_ru(
-        it, FfiConverterString.lower(`rawCommandRu`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_parse_command_tier0_ru(
+        it,
+        
+        FfiConverterString.lower(`rawCommandRu`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(CoreException::class)override fun `prepareExternalHandoff`(`pendingTxId`: kotlin.String, `rail`: PaymentRailKind, `authProof`: AuthProof, `nowTs`: kotlin.Long): ExternalPaymentHandoffPayload {
+            return FfiConverterTypeExternalPaymentHandoffPayload.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_prepare_external_handoff(
+        it,
+        
+        FfiConverterString.lower(`pendingTxId`),
+        FfiConverterTypePaymentRailKind.lower(`rail`),
+        FfiConverterTypeAuthProof.lower(`authProof`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2687,10 +3107,15 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
      */
     @Throws(CoreException::class)override fun `proposeCommandRu`(`sourceCardId`: kotlin.String, `rawCommandRu`: kotlin.String, `origin`: TxOrigin, `nowTs`: kotlin.Long): CommandProposal {
             return FfiConverterTypeCommandProposal.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_propose_command_ru(
-        it, FfiConverterString.lower(`sourceCardId`),FfiConverterString.lower(`rawCommandRu`),FfiConverterTypeTxOrigin.lower(`origin`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_propose_command_ru(
+        it,
+        
+        FfiConverterString.lower(`sourceCardId`),
+        FfiConverterString.lower(`rawCommandRu`),
+        FfiConverterTypeTxOrigin.lower(`origin`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2703,10 +3128,15 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
      */
     @Throws(CoreException::class)override fun `proposeCommandWithLlmRu`(`sourceCardId`: kotlin.String, `rawCommandRu`: kotlin.String, `origin`: TxOrigin, `nowTs`: kotlin.Long): CommandProposal {
             return FfiConverterTypeCommandProposal.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_propose_command_with_llm_ru(
-        it, FfiConverterString.lower(`sourceCardId`),FfiConverterString.lower(`rawCommandRu`),FfiConverterTypeTxOrigin.lower(`origin`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_propose_command_with_llm_ru(
+        it,
+        
+        FfiConverterString.lower(`sourceCardId`),
+        FfiConverterString.lower(`rawCommandRu`),
+        FfiConverterTypeTxOrigin.lower(`origin`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2716,10 +3146,48 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `proposeFromCommandRu`(`sourceCardId`: kotlin.String, `rawCommandRu`: kotlin.String, `origin`: TxOrigin, `nowTs`: kotlin.Long): CommandExecutionOutcome {
             return FfiConverterTypeCommandExecutionOutcome.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_propose_from_command_ru(
-        it, FfiConverterString.lower(`sourceCardId`),FfiConverterString.lower(`rawCommandRu`),FfiConverterTypeTxOrigin.lower(`origin`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_propose_from_command_ru(
+        it,
+        
+        FfiConverterString.lower(`sourceCardId`),
+        FfiConverterString.lower(`rawCommandRu`),
+        FfiConverterTypeTxOrigin.lower(`origin`),
+        FfiConverterLong.lower(`nowTs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(CoreException::class)override fun `reactivateUnexecutedChatItems`(`nowTs`: kotlin.Long): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_reactivate_unexecuted_chat_items(
+        it,
+        
+        FfiConverterLong.lower(`nowTs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(CoreException::class)override fun `reconcileIncomingNotification`(`bank`: kotlin.String, `amountUzs`: kotlin.Long, `timestampMs`: kotlin.Long, `rawHash`: kotlin.String): ReconcileResult {
+            return FfiConverterTypeReconcileResult.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_reconcile_incoming_notification(
+        it,
+        
+        FfiConverterString.lower(`bank`),
+        FfiConverterLong.lower(`amountUzs`),
+        FfiConverterLong.lower(`timestampMs`),
+        FfiConverterString.lower(`rawHash`),_status)
 }
     }
     )
@@ -2729,10 +3197,15 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `recordIncomingTransfer`(`cardId`: kotlin.String, `senderDisplay`: kotlin.String, `amountTiyin`: kotlin.Long, `nowTs`: kotlin.Long): TransactionReceipt {
             return FfiConverterTypeTransactionReceipt.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_record_incoming_transfer(
-        it, FfiConverterString.lower(`cardId`),FfiConverterString.lower(`senderDisplay`),FfiConverterLong.lower(`amountTiyin`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_record_incoming_transfer(
+        it,
+        
+        FfiConverterString.lower(`cardId`),
+        FfiConverterString.lower(`senderDisplay`),
+        FfiConverterLong.lower(`amountTiyin`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2740,12 +3213,28 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
 
     
+    @Throws(CoreException::class)override fun `registerBiometricConfirmationPubkeyHex`(`pubkeyDerHex`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_register_biometric_confirmation_pubkey_hex(
+        it,
+        
+        FfiConverterString.lower(`pubkeyDerHex`),_status)
+}
+    }
+    
+    
+
+    
     @Throws(CoreException::class)override fun `registerConfirmationPublicKey`(`publicKeyDer`: kotlin.ByteArray)
         = 
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_register_confirmation_public_key(
-        it, FfiConverterByteArray.lower(`publicKeyDer`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_register_confirmation_public_key(
+        it,
+        
+        FfiConverterByteArray.lower(`publicKeyDer`),_status)
 }
     }
     
@@ -2754,10 +3243,18 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `registerModel`(`kind`: ModelKind, `modelId`: kotlin.String, `path`: kotlin.String, `sha256`: kotlin.String, `sizeBytes`: kotlin.Long, `license`: kotlin.String, `nowTs`: kotlin.Long): ModelRecord {
             return FfiConverterTypeModelRecord.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_register_model(
-        it, FfiConverterTypeModelKind.lower(`kind`),FfiConverterString.lower(`modelId`),FfiConverterString.lower(`path`),FfiConverterString.lower(`sha256`),FfiConverterLong.lower(`sizeBytes`),FfiConverterString.lower(`license`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_register_model(
+        it,
+        
+        FfiConverterTypeModelKind.lower(`kind`),
+        FfiConverterString.lower(`modelId`),
+        FfiConverterString.lower(`path`),
+        FfiConverterString.lower(`sha256`),
+        FfiConverterLong.lower(`sizeBytes`),
+        FfiConverterString.lower(`license`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2767,10 +3264,29 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `rephraseChatItemRu`(`chatItemId`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_rephrase_chat_item_ru(
-        it, FfiConverterString.lower(`chatItemId`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_rephrase_chat_item_ru(
+        it,
+        
+        FfiConverterString.lower(`chatItemId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(CoreException::class)override fun `searchTransactions`(`query`: kotlin.String, `cardId`: kotlin.String?, `limit`: kotlin.UInt): List<TransactionRecord> {
+            return FfiConverterSequenceTypeTransactionRecord.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_search_transactions(
+        it,
+        
+        FfiConverterString.lower(`query`),
+        FfiConverterOptionalString.lower(`cardId`),
+        FfiConverterUInt.lower(`limit`),_status)
 }
     }
     )
@@ -2780,10 +3296,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `setDefaultCard`(`cardId`: kotlin.String): Card {
             return FfiConverterTypeCard.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_set_default_card(
-        it, FfiConverterString.lower(`cardId`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_set_default_card(
+        it,
+        
+        FfiConverterString.lower(`cardId`),_status)
 }
     }
     )
@@ -2791,12 +3309,27 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
 
     
+    @Throws(CoreException::class)override fun `setRailMode`(`mode`: RailMode)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_set_rail_mode(
+        it,
+        
+        FfiConverterTypeRailMode.lower(`mode`),_status)
+}
+    }
+    
+    
+
+    
     @Throws(CoreException::class)override fun `speakerDeleteProfile`()
         = 
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_speaker_delete_profile(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_speaker_delete_profile(
+        it,
+        _status)
 }
     }
     
@@ -2805,10 +3338,14 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `speakerEnrollAddSample`(`embedding`: List<kotlin.Float>, `modelId`: kotlin.String, `nowTs`: kotlin.Long): SpeakerEnrollmentState {
             return FfiConverterTypeSpeakerEnrollmentState.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_speaker_enroll_add_sample(
-        it, FfiConverterSequenceFloat.lower(`embedding`),FfiConverterString.lower(`modelId`),FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_speaker_enroll_add_sample(
+        it,
+        
+        FfiConverterSequenceFloat.lower(`embedding`),
+        FfiConverterString.lower(`modelId`),
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2818,10 +3355,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `speakerEnrollFinish`(`nowTs`: kotlin.Long): SpeakerProfileInfo {
             return FfiConverterTypeSpeakerProfileInfo.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_speaker_enroll_finish(
-        it, FfiConverterLong.lower(`nowTs`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_speaker_enroll_finish(
+        it,
+        
+        FfiConverterLong.lower(`nowTs`),_status)
 }
     }
     )
@@ -2830,10 +3369,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
 
     override fun `speakerProfileInfo`(): SpeakerProfileInfo? {
             return FfiConverterOptionalTypeSpeakerProfileInfo.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_speaker_profile_info(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_speaker_profile_info(
+        it,
+        _status)
 }
     }
     )
@@ -2843,10 +3383,12 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `speakerSetEnforceOwner`(`enforce`: kotlin.Boolean)
         = 
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_speaker_set_enforce_owner(
-        it, FfiConverterBoolean.lower(`enforce`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_speaker_set_enforce_owner(
+        it,
+        
+        FfiConverterBoolean.lower(`enforce`),_status)
 }
     }
     
@@ -2855,10 +3397,42 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `speakerVerify`(`embedding`: List<kotlin.Float>, `modelId`: kotlin.String): SpeakerDecision {
             return FfiConverterTypeSpeakerDecision.lift(
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_speaker_verify(
-        it, FfiConverterSequenceFloat.lower(`embedding`),FfiConverterString.lower(`modelId`),_status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_speaker_verify(
+        it,
+        
+        FfiConverterSequenceFloat.lower(`embedding`),
+        FfiConverterString.lower(`modelId`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `supportedUzbekBanks`(): List<UzbekBankApp> {
+            return FfiConverterSequenceTypeUzbekBankApp.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_supported_uzbek_banks(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(CoreException::class)override fun `updateHandoffTargetBank`(`pendingTxId`: kotlin.String, `targetBank`: kotlin.String): HandoffInstruction {
+            return FfiConverterTypeHandoffInstruction.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_update_handoff_target_bank(
+        it,
+        
+        FfiConverterString.lower(`pendingTxId`),
+        FfiConverterString.lower(`targetBank`),_status)
 }
     }
     )
@@ -2868,10 +3442,11 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
     @Throws(CoreException::class)override fun `wipeAllData`()
         = 
-    callWithPointer {
+    callWithHandle {
     uniffiRustCallWithError(CoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_argon_core_fn_method_argoncore_wipe_all_data(
-        it, _status)
+    UniffiLib.uniffi_argon_core_fn_method_argoncore_wipe_all_data(
+        it,
+        _status)
 }
     }
     
@@ -2880,50 +3455,63 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface {
     
 
     
+
+
     
+    
+    /**
+     * @suppress
+     */
     companion object
     
 }
 
+
 /**
  * @suppress
  */
-public object FfiConverterTypeArgonCore: FfiConverter<ArgonCore, Pointer> {
-
-    override fun lower(value: ArgonCore): Pointer {
-        return value.uniffiClonePointer()
+public object FfiConverterTypeArgonCore: FfiConverter<ArgonCore, Long> {
+    override fun lower(value: ArgonCore): Long {
+        return value.uniffiCloneHandle()
     }
 
-    override fun lift(value: Pointer): ArgonCore {
-        return ArgonCore(value)
+    override fun lift(value: Long): ArgonCore {
+        return ArgonCore(UniffiWithHandle, value)
     }
 
     override fun read(buf: ByteBuffer): ArgonCore {
-        // The Rust code always writes pointers as 8 bytes, and will
-        // fail to compile if they don't fit.
-        return lift(Pointer(buf.getLong()))
+        return lift(buf.getLong())
     }
 
     override fun allocationSize(value: ArgonCore) = 8UL
 
     override fun write(value: ArgonCore, buf: ByteBuffer) {
-        // The Rust code always expects pointers written as 8 bytes,
-        // and will fail to compile if they don't fit.
-        buf.putLong(Pointer.nativeValue(lower(value)))
+        buf.putLong(lower(value))
     }
 }
 
 
 
 data class Card (
-    var `id`: kotlin.String, 
-    var `panMasked`: kotlin.String, 
-    var `cardLast4`: kotlin.String, 
-    var `network`: CardNetwork, 
-    var `issuerName`: kotlin.String?, 
-    var `balanceTiyin`: kotlin.Long, 
+    var `id`: kotlin.String
+    , 
+    var `panMasked`: kotlin.String
+    , 
+    var `cardLast4`: kotlin.String
+    , 
+    var `network`: CardNetwork
+    , 
+    var `issuerName`: kotlin.String?
+    , 
+    var `balanceTiyin`: kotlin.Long
+    , 
     var `isDefault`: kotlin.Boolean
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -2968,13 +3556,23 @@ public object FfiConverterTypeCard: FfiConverterRustBuffer<Card> {
 
 
 data class CardInspectionResult (
-    var `network`: CardNetwork, 
-    var `issuerName`: kotlin.String?, 
-    var `isLengthComplete`: kotlin.Boolean, 
-    var `isLuhnValid`: kotlin.Boolean, 
-    var `panMaskedPreview`: kotlin.String, 
+    var `network`: CardNetwork
+    , 
+    var `issuerName`: kotlin.String?
+    , 
+    var `isLengthComplete`: kotlin.Boolean
+    , 
+    var `isLuhnValid`: kotlin.Boolean
+    , 
+    var `panMaskedPreview`: kotlin.String
+    , 
     var `cardLast4`: kotlin.String?
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3016,10 +3614,17 @@ public object FfiConverterTypeCardInspectionResult: FfiConverterRustBuffer<CardI
 
 
 data class CategorySpendSummary (
-    var `category`: kotlin.String, 
-    var `totalAmountTiyin`: kotlin.Long, 
+    var `category`: kotlin.String
+    , 
+    var `totalAmountTiyin`: kotlin.Long
+    , 
     var `txCount`: kotlin.Long
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3052,17 +3657,31 @@ public object FfiConverterTypeCategorySpendSummary: FfiConverterRustBuffer<Categ
 
 
 data class ChatItem (
-    var `id`: kotlin.String, 
-    var `role`: kotlin.String, 
-    var `triggerKind`: kotlin.String?, 
-    var `triggerRefId`: kotlin.String?, 
-    var `triggerScope`: kotlin.String?, 
-    var `bodyText`: kotlin.String, 
-    var `status`: kotlin.String, 
-    var `remindAt`: kotlin.Long?, 
-    var `pendingTxId`: kotlin.String?, 
+    var `id`: kotlin.String
+    , 
+    var `role`: kotlin.String
+    , 
+    var `triggerKind`: kotlin.String?
+    , 
+    var `triggerRefId`: kotlin.String?
+    , 
+    var `triggerScope`: kotlin.String?
+    , 
+    var `bodyText`: kotlin.String
+    , 
+    var `status`: kotlin.String
+    , 
+    var `remindAt`: kotlin.Long?
+    , 
+    var `pendingTxId`: kotlin.String?
+    , 
     var `createdAt`: kotlin.Long
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3116,11 +3735,19 @@ public object FfiConverterTypeChatItem: FfiConverterRustBuffer<ChatItem> {
 
 
 data class ContactCandidate (
-    var `contactId`: kotlin.String, 
-    var `displayName`: kotlin.String, 
-    var `cardPanMasked`: kotlin.String, 
+    var `contactId`: kotlin.String
+    , 
+    var `displayName`: kotlin.String
+    , 
+    var `cardPanMasked`: kotlin.String
+    , 
     var `network`: CardNetwork
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3156,13 +3783,23 @@ public object FfiConverterTypeContactCandidate: FfiConverterRustBuffer<ContactCa
 
 
 data class ContactRecord (
-    var `id`: kotlin.String, 
-    var `displayName`: kotlin.String, 
-    var `cardPanMasked`: kotlin.String, 
-    var `cardToken`: kotlin.String, 
-    var `network`: CardNetwork, 
+    var `id`: kotlin.String
+    , 
+    var `displayName`: kotlin.String
+    , 
+    var `cardPanMasked`: kotlin.String
+    , 
+    var `cardToken`: kotlin.String
+    , 
+    var `network`: CardNetwork
+    , 
     var `aliasesRu`: List<kotlin.String>
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3204,10 +3841,17 @@ public object FfiConverterTypeContactRecord: FfiConverterRustBuffer<ContactRecor
 
 
 data class CoreInfo (
-    var `version`: kotlin.String, 
-    var `schemaVersion`: kotlin.UInt, 
+    var `version`: kotlin.String
+    , 
+    var `schemaVersion`: kotlin.UInt
+    , 
     var `experimentalEnabled`: kotlin.Boolean
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3239,11 +3883,179 @@ public object FfiConverterTypeCoreInfo: FfiConverterRustBuffer<CoreInfo> {
 
 
 
+data class ExternalPaymentHandoffPayload (
+    var `rail`: PaymentRailKind
+    , 
+    var `pendingTxId`: kotlin.String
+    , 
+    var `amountTiyin`: kotlin.Long
+    , 
+    var `amountUzs`: kotlin.Long
+    , 
+    var `recipientDisplay`: kotlin.String
+    , 
+    var `recipientMasked`: kotlin.String
+    , 
+    var `deepLinkUri`: kotlin.String
+    , 
+    var `fallbackUrl`: kotlin.String
+    , 
+    var `packageName`: kotlin.String
+    , 
+    var `payloadHash`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeExternalPaymentHandoffPayload: FfiConverterRustBuffer<ExternalPaymentHandoffPayload> {
+    override fun read(buf: ByteBuffer): ExternalPaymentHandoffPayload {
+        return ExternalPaymentHandoffPayload(
+            FfiConverterTypePaymentRailKind.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ExternalPaymentHandoffPayload) = (
+            FfiConverterTypePaymentRailKind.allocationSize(value.`rail`) +
+            FfiConverterString.allocationSize(value.`pendingTxId`) +
+            FfiConverterLong.allocationSize(value.`amountTiyin`) +
+            FfiConverterLong.allocationSize(value.`amountUzs`) +
+            FfiConverterString.allocationSize(value.`recipientDisplay`) +
+            FfiConverterString.allocationSize(value.`recipientMasked`) +
+            FfiConverterString.allocationSize(value.`deepLinkUri`) +
+            FfiConverterString.allocationSize(value.`fallbackUrl`) +
+            FfiConverterString.allocationSize(value.`packageName`) +
+            FfiConverterString.allocationSize(value.`payloadHash`)
+    )
+
+    override fun write(value: ExternalPaymentHandoffPayload, buf: ByteBuffer) {
+            FfiConverterTypePaymentRailKind.write(value.`rail`, buf)
+            FfiConverterString.write(value.`pendingTxId`, buf)
+            FfiConverterLong.write(value.`amountTiyin`, buf)
+            FfiConverterLong.write(value.`amountUzs`, buf)
+            FfiConverterString.write(value.`recipientDisplay`, buf)
+            FfiConverterString.write(value.`recipientMasked`, buf)
+            FfiConverterString.write(value.`deepLinkUri`, buf)
+            FfiConverterString.write(value.`fallbackUrl`, buf)
+            FfiConverterString.write(value.`packageName`, buf)
+            FfiConverterString.write(value.`payloadHash`, buf)
+    }
+}
+
+
+
+data class HandoffInstruction (
+    var `pendingTxId`: kotlin.String
+    , 
+    var `amountUzs`: kotlin.Long
+    , 
+    var `amountTiyin`: kotlin.Long
+    , 
+    var `targetBank`: kotlin.String
+    , 
+    var `recipientLabel`: kotlin.String
+    , 
+    var `recipientCardOrPhone`: kotlin.String
+    , 
+    var `createdAtMs`: kotlin.Long
+    , 
+    var `deepLinkUri`: kotlin.String?
+    , 
+    var `fallbackUrl`: kotlin.String?
+    , 
+    var `packageName`: kotlin.String
+    , 
+    var `railMode`: RailMode
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeHandoffInstruction: FfiConverterRustBuffer<HandoffInstruction> {
+    override fun read(buf: ByteBuffer): HandoffInstruction {
+        return HandoffInstruction(
+            FfiConverterString.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeRailMode.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: HandoffInstruction) = (
+            FfiConverterString.allocationSize(value.`pendingTxId`) +
+            FfiConverterLong.allocationSize(value.`amountUzs`) +
+            FfiConverterLong.allocationSize(value.`amountTiyin`) +
+            FfiConverterString.allocationSize(value.`targetBank`) +
+            FfiConverterString.allocationSize(value.`recipientLabel`) +
+            FfiConverterString.allocationSize(value.`recipientCardOrPhone`) +
+            FfiConverterLong.allocationSize(value.`createdAtMs`) +
+            FfiConverterOptionalString.allocationSize(value.`deepLinkUri`) +
+            FfiConverterOptionalString.allocationSize(value.`fallbackUrl`) +
+            FfiConverterString.allocationSize(value.`packageName`) +
+            FfiConverterTypeRailMode.allocationSize(value.`railMode`)
+    )
+
+    override fun write(value: HandoffInstruction, buf: ByteBuffer) {
+            FfiConverterString.write(value.`pendingTxId`, buf)
+            FfiConverterLong.write(value.`amountUzs`, buf)
+            FfiConverterLong.write(value.`amountTiyin`, buf)
+            FfiConverterString.write(value.`targetBank`, buf)
+            FfiConverterString.write(value.`recipientLabel`, buf)
+            FfiConverterString.write(value.`recipientCardOrPhone`, buf)
+            FfiConverterLong.write(value.`createdAtMs`, buf)
+            FfiConverterOptionalString.write(value.`deepLinkUri`, buf)
+            FfiConverterOptionalString.write(value.`fallbackUrl`, buf)
+            FfiConverterString.write(value.`packageName`, buf)
+            FfiConverterTypeRailMode.write(value.`railMode`, buf)
+    }
+}
+
+
+
 data class LlmInfo (
-    var `modelId`: kotlin.String, 
-    var `promptVersion`: kotlin.String, 
+    var `modelId`: kotlin.String
+    , 
+    var `promptVersion`: kotlin.String
+    , 
     var `nCtx`: kotlin.UInt
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3276,11 +4088,21 @@ public object FfiConverterTypeLlmInfo: FfiConverterRustBuffer<LlmInfo> {
 
 
 data class LlmParams (
-    var `nCtx`: kotlin.UInt, 
-    var `nThreads`: kotlin.UInt, 
-    var `maxTokens`: kotlin.UInt, 
+    var `nCtx`: kotlin.UInt
+    , 
+    var `nThreads`: kotlin.UInt
+    , 
+    var `nThreadsBatch`: kotlin.UInt
+    , 
+    var `maxTokens`: kotlin.UInt
+    , 
     var `temperature`: kotlin.Float
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3294,6 +4116,7 @@ public object FfiConverterTypeLlmParams: FfiConverterRustBuffer<LlmParams> {
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
             FfiConverterFloat.read(buf),
         )
     }
@@ -3301,6 +4124,7 @@ public object FfiConverterTypeLlmParams: FfiConverterRustBuffer<LlmParams> {
     override fun allocationSize(value: LlmParams) = (
             FfiConverterUInt.allocationSize(value.`nCtx`) +
             FfiConverterUInt.allocationSize(value.`nThreads`) +
+            FfiConverterUInt.allocationSize(value.`nThreadsBatch`) +
             FfiConverterUInt.allocationSize(value.`maxTokens`) +
             FfiConverterFloat.allocationSize(value.`temperature`)
     )
@@ -3308,6 +4132,7 @@ public object FfiConverterTypeLlmParams: FfiConverterRustBuffer<LlmParams> {
     override fun write(value: LlmParams, buf: ByteBuffer) {
             FfiConverterUInt.write(value.`nCtx`, buf)
             FfiConverterUInt.write(value.`nThreads`, buf)
+            FfiConverterUInt.write(value.`nThreadsBatch`, buf)
             FfiConverterUInt.write(value.`maxTokens`, buf)
             FfiConverterFloat.write(value.`temperature`, buf)
     }
@@ -3316,16 +4141,43 @@ public object FfiConverterTypeLlmParams: FfiConverterRustBuffer<LlmParams> {
 
 
 data class LlmRuntimeStats (
-    var `modelId`: kotlin.String, 
-    var `modelSizeBytes`: kotlin.ULong, 
-    var `nCtx`: kotlin.UInt, 
-    var `kvCacheType`: kotlin.String, 
-    var `prefixTokensCached`: kotlin.UInt, 
-    var `lastPromptMs`: kotlin.UInt, 
-    var `lastGenMs`: kotlin.UInt, 
-    var `lastTotalMs`: kotlin.UInt, 
+    var `modelId`: kotlin.String
+    , 
+    var `modelSizeBytes`: kotlin.ULong
+    , 
+    var `nCtx`: kotlin.UInt
+    , 
+    var `kvCacheType`: kotlin.String
+    , 
+    var `prefixTokensCached`: kotlin.UInt
+    , 
+    var `lastPromptMs`: kotlin.UInt
+    , 
+    var `lastGenMs`: kotlin.UInt
+    , 
+    var `lastTotalMs`: kotlin.UInt
+    , 
     var `lastRssBytes`: kotlin.ULong
-) {
+    , 
+    var `lastPromptTokens`: kotlin.UInt
+    , 
+    var `lastGeneratedTokens`: kotlin.UInt
+    , 
+    var `lastDecodeTokPerSec`: kotlin.Double
+    , 
+    var `lastKvPartialClearOk`: kotlin.Boolean
+    , 
+    var `kvFallbackCount`: kotlin.ULong
+    , 
+    var `kvTotalTurns`: kotlin.ULong
+    , 
+    var `kvFallbackRate`: kotlin.Double
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3345,6 +4197,13 @@ public object FfiConverterTypeLlmRuntimeStats: FfiConverterRustBuffer<LlmRuntime
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterDouble.read(buf),
         )
     }
 
@@ -3357,7 +4216,14 @@ public object FfiConverterTypeLlmRuntimeStats: FfiConverterRustBuffer<LlmRuntime
             FfiConverterUInt.allocationSize(value.`lastPromptMs`) +
             FfiConverterUInt.allocationSize(value.`lastGenMs`) +
             FfiConverterUInt.allocationSize(value.`lastTotalMs`) +
-            FfiConverterULong.allocationSize(value.`lastRssBytes`)
+            FfiConverterULong.allocationSize(value.`lastRssBytes`) +
+            FfiConverterUInt.allocationSize(value.`lastPromptTokens`) +
+            FfiConverterUInt.allocationSize(value.`lastGeneratedTokens`) +
+            FfiConverterDouble.allocationSize(value.`lastDecodeTokPerSec`) +
+            FfiConverterBoolean.allocationSize(value.`lastKvPartialClearOk`) +
+            FfiConverterULong.allocationSize(value.`kvFallbackCount`) +
+            FfiConverterULong.allocationSize(value.`kvTotalTurns`) +
+            FfiConverterDouble.allocationSize(value.`kvFallbackRate`)
     )
 
     override fun write(value: LlmRuntimeStats, buf: ByteBuffer) {
@@ -3370,20 +4236,38 @@ public object FfiConverterTypeLlmRuntimeStats: FfiConverterRustBuffer<LlmRuntime
             FfiConverterUInt.write(value.`lastGenMs`, buf)
             FfiConverterUInt.write(value.`lastTotalMs`, buf)
             FfiConverterULong.write(value.`lastRssBytes`, buf)
+            FfiConverterUInt.write(value.`lastPromptTokens`, buf)
+            FfiConverterUInt.write(value.`lastGeneratedTokens`, buf)
+            FfiConverterDouble.write(value.`lastDecodeTokPerSec`, buf)
+            FfiConverterBoolean.write(value.`lastKvPartialClearOk`, buf)
+            FfiConverterULong.write(value.`kvFallbackCount`, buf)
+            FfiConverterULong.write(value.`kvTotalTurns`, buf)
+            FfiConverterDouble.write(value.`kvFallbackRate`, buf)
     }
 }
 
 
 
 data class ModelRecord (
-    var `id`: kotlin.String, 
-    var `kind`: ModelKind, 
-    var `path`: kotlin.String, 
-    var `sha256`: kotlin.String, 
-    var `sizeBytes`: kotlin.Long, 
-    var `license`: kotlin.String, 
+    var `id`: kotlin.String
+    , 
+    var `kind`: ModelKind
+    , 
+    var `path`: kotlin.String
+    , 
+    var `sha256`: kotlin.String
+    , 
+    var `sizeBytes`: kotlin.Long
+    , 
+    var `license`: kotlin.String
+    , 
     var `registeredAt`: kotlin.Long
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3428,12 +4312,21 @@ public object FfiConverterTypeModelRecord: FfiConverterRustBuffer<ModelRecord> {
 
 
 data class NetworkEvent (
-    var `id`: kotlin.Long, 
-    var `host`: kotlin.String, 
-    var `purpose`: kotlin.String, 
-    var `bytes`: kotlin.Long, 
+    var `id`: kotlin.Long
+    , 
+    var `host`: kotlin.String
+    , 
+    var `purpose`: kotlin.String
+    , 
+    var `bytes`: kotlin.Long
+    , 
     var `ts`: kotlin.Long
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3472,20 +4365,37 @@ public object FfiConverterTypeNetworkEvent: FfiConverterRustBuffer<NetworkEvent>
 
 
 data class PendingTransaction (
-    var `id`: kotlin.String, 
-    var `sourceOrigin`: kotlin.String, 
-    var `sourceCardId`: kotlin.String, 
-    var `recipientContactId`: kotlin.String?, 
-    var `recipientDisplay`: kotlin.String, 
-    var `recipientToken`: kotlin.String, 
-    var `amountTiyin`: kotlin.Long, 
-    var `currency`: kotlin.String, 
-    var `requiresBiometric`: kotlin.Boolean, 
-    var `payloadHash`: kotlin.String, 
-    var `status`: kotlin.String, 
-    var `createdAt`: kotlin.Long, 
+    var `id`: kotlin.String
+    , 
+    var `sourceOrigin`: kotlin.String
+    , 
+    var `sourceCardId`: kotlin.String
+    , 
+    var `recipientContactId`: kotlin.String?
+    , 
+    var `recipientDisplay`: kotlin.String
+    , 
+    var `recipientToken`: kotlin.String
+    , 
+    var `amountTiyin`: kotlin.Long
+    , 
+    var `currency`: kotlin.String
+    , 
+    var `requiresBiometric`: kotlin.Boolean
+    , 
+    var `payloadHash`: kotlin.String
+    , 
+    var `status`: kotlin.String
+    , 
+    var `createdAt`: kotlin.Long
+    , 
     var `expiresAt`: kotlin.Long
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3548,16 +4458,29 @@ public object FfiConverterTypePendingTransaction: FfiConverterRustBuffer<Pending
 
 
 data class RecurringBill (
-    var `id`: kotlin.String, 
-    var `title`: kotlin.String, 
-    var `category`: kotlin.String, 
-    var `recipientDisplay`: kotlin.String, 
-    var `recipientToken`: kotlin.String, 
-    var `expectedAmountTiyin`: kotlin.Long, 
-    var `dueDayOfMonth`: kotlin.Int, 
-    var `nextDueAt`: kotlin.Long, 
+    var `id`: kotlin.String
+    , 
+    var `title`: kotlin.String
+    , 
+    var `category`: kotlin.String
+    , 
+    var `recipientDisplay`: kotlin.String
+    , 
+    var `recipientToken`: kotlin.String
+    , 
+    var `expectedAmountTiyin`: kotlin.Long
+    , 
+    var `dueDayOfMonth`: kotlin.Int
+    , 
+    var `nextDueAt`: kotlin.Long
+    , 
     var `lastPaidAt`: kotlin.Long?
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3608,9 +4531,15 @@ public object FfiConverterTypeRecurringBill: FfiConverterRustBuffer<RecurringBil
 
 
 data class SpeakerEnrollmentState (
-    var `samplesCollected`: kotlin.UInt, 
+    var `samplesCollected`: kotlin.UInt
+    , 
     var `samplesRequired`: kotlin.UInt
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3640,12 +4569,21 @@ public object FfiConverterTypeSpeakerEnrollmentState: FfiConverterRustBuffer<Spe
 
 
 data class SpeakerProfileInfo (
-    var `modelId`: kotlin.String, 
-    var `dim`: kotlin.UInt, 
-    var `samples`: kotlin.UInt, 
-    var `threshold`: kotlin.Float, 
+    var `modelId`: kotlin.String
+    , 
+    var `dim`: kotlin.UInt
+    , 
+    var `samples`: kotlin.UInt
+    , 
+    var `threshold`: kotlin.Float
+    , 
     var `createdAt`: kotlin.Long
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3684,12 +4622,21 @@ public object FfiConverterTypeSpeakerProfileInfo: FfiConverterRustBuffer<Speaker
 
 
 data class TransactionReceipt (
-    var `transactionId`: kotlin.String, 
-    var `pendingTxId`: kotlin.String, 
-    var `amountTiyin`: kotlin.Long, 
-    var `newBalanceTiyin`: kotlin.Long, 
+    var `transactionId`: kotlin.String
+    , 
+    var `pendingTxId`: kotlin.String
+    , 
+    var `amountTiyin`: kotlin.Long
+    , 
+    var `newBalanceTiyin`: kotlin.Long
+    , 
     var `executedAt`: kotlin.Long
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3728,16 +4675,29 @@ public object FfiConverterTypeTransactionReceipt: FfiConverterRustBuffer<Transac
 
 
 data class TransactionRecord (
-    var `id`: kotlin.String, 
-    var `cardLast4`: kotlin.String, 
-    var `direction`: kotlin.String, 
-    var `amountTiyin`: kotlin.Long, 
-    var `currency`: kotlin.String, 
-    var `category`: kotlin.String, 
-    var `merchantOrRecipient`: kotlin.String, 
-    var `status`: kotlin.String, 
+    var `id`: kotlin.String
+    , 
+    var `cardLast4`: kotlin.String
+    , 
+    var `direction`: kotlin.String
+    , 
+    var `amountTiyin`: kotlin.Long
+    , 
+    var `currency`: kotlin.String
+    , 
+    var `category`: kotlin.String
+    , 
+    var `merchantOrRecipient`: kotlin.String
+    , 
+    var `status`: kotlin.String
+    , 
     var `occurredAt`: kotlin.Long
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -3787,21 +4747,150 @@ public object FfiConverterTypeTransactionRecord: FfiConverterRustBuffer<Transact
 
 
 
+data class UzbekBankApp (
+    var `id`: kotlin.String
+    , 
+    var `displayName`: kotlin.String
+    , 
+    var `packageName`: kotlin.String
+    , 
+    var `deepLinkScheme`: kotlin.String?
+    , 
+    var `fallbackUrl`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeUzbekBankApp: FfiConverterRustBuffer<UzbekBankApp> {
+    override fun read(buf: ByteBuffer): UzbekBankApp {
+        return UzbekBankApp(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: UzbekBankApp) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`displayName`) +
+            FfiConverterString.allocationSize(value.`packageName`) +
+            FfiConverterOptionalString.allocationSize(value.`deepLinkScheme`) +
+            FfiConverterOptionalString.allocationSize(value.`fallbackUrl`)
+    )
+
+    override fun write(value: UzbekBankApp, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`displayName`, buf)
+            FfiConverterString.write(value.`packageName`, buf)
+            FfiConverterOptionalString.write(value.`deepLinkScheme`, buf)
+            FfiConverterOptionalString.write(value.`fallbackUrl`, buf)
+    }
+}
+
+
+
+data class WalletSnapshot (
+    var `cards`: List<Card>
+    , 
+    var `totalBalanceTiyin`: kotlin.Long
+    , 
+    var `contacts`: List<ContactRecord>
+    , 
+    var `transactions`: List<TransactionRecord>
+    , 
+    var `recurringBills`: List<RecurringBill>
+    , 
+    var `chatFeed`: List<ChatItem>
+    , 
+    var `activeChatCount`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeWalletSnapshot: FfiConverterRustBuffer<WalletSnapshot> {
+    override fun read(buf: ByteBuffer): WalletSnapshot {
+        return WalletSnapshot(
+            FfiConverterSequenceTypeCard.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterSequenceTypeContactRecord.read(buf),
+            FfiConverterSequenceTypeTransactionRecord.read(buf),
+            FfiConverterSequenceTypeRecurringBill.read(buf),
+            FfiConverterSequenceTypeChatItem.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: WalletSnapshot) = (
+            FfiConverterSequenceTypeCard.allocationSize(value.`cards`) +
+            FfiConverterLong.allocationSize(value.`totalBalanceTiyin`) +
+            FfiConverterSequenceTypeContactRecord.allocationSize(value.`contacts`) +
+            FfiConverterSequenceTypeTransactionRecord.allocationSize(value.`transactions`) +
+            FfiConverterSequenceTypeRecurringBill.allocationSize(value.`recurringBills`) +
+            FfiConverterSequenceTypeChatItem.allocationSize(value.`chatFeed`) +
+            FfiConverterUInt.allocationSize(value.`activeChatCount`)
+    )
+
+    override fun write(value: WalletSnapshot, buf: ByteBuffer) {
+            FfiConverterSequenceTypeCard.write(value.`cards`, buf)
+            FfiConverterLong.write(value.`totalBalanceTiyin`, buf)
+            FfiConverterSequenceTypeContactRecord.write(value.`contacts`, buf)
+            FfiConverterSequenceTypeTransactionRecord.write(value.`transactions`, buf)
+            FfiConverterSequenceTypeRecurringBill.write(value.`recurringBills`, buf)
+            FfiConverterSequenceTypeChatItem.write(value.`chatFeed`, buf)
+            FfiConverterUInt.write(value.`activeChatCount`, buf)
+    }
+}
+
+
+
 sealed class AuthProof {
     
     data class VoiceConfirmed(
-        val `signedPayloadHash`: kotlin.String) : AuthProof() {
+        val `signedPayloadHash`: kotlin.String) : AuthProof()
+        
+    {
+        
+
         companion object
     }
     
     data class BiometricOrButtonConfirmed(
         val `signedPayloadHash`: kotlin.String, 
-        val `keystoreSignatureHex`: kotlin.String) : AuthProof() {
+        val `keystoreSignatureHex`: kotlin.String) : AuthProof()
+        
+    {
+        
+
         companion object
     }
     
 
     
+
+    
+    
+
+
     companion object
 }
 
@@ -3822,7 +4911,7 @@ public object FfiConverterTypeAuthProof : FfiConverterRustBuffer<AuthProof>{
         }
     }
 
-    override fun allocationSize(value: AuthProof) = when(value) {
+    override fun allocationSize(value: AuthProof): ULong = when(value) {
         is AuthProof.VoiceConfirmed -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
@@ -3869,6 +4958,10 @@ enum class CardNetwork {
     VISA,
     MASTERCARD,
     UNKNOWN;
+
+    
+
+
     companion object
 }
 
@@ -3897,23 +4990,40 @@ public object FfiConverterTypeCardNetwork: FfiConverterRustBuffer<CardNetwork> {
 sealed class ChatActionOutcome {
     
     data class PaymentReady(
-        val `pendingTx`: PendingTransaction) : ChatActionOutcome() {
+        val `pendingTx`: uniffi.argon_core.PendingTransaction) : ChatActionOutcome()
+        
+    {
+        
+
         companion object
     }
     
     data class Snoozed(
-        val `remindAt`: kotlin.Long) : ChatActionOutcome() {
+        val `remindAt`: kotlin.Long) : ChatActionOutcome()
+        
+    {
+        
+
         companion object
     }
     
     data class Suppressed(
         val `triggerKind`: kotlin.String, 
-        val `triggerScope`: kotlin.String) : ChatActionOutcome() {
+        val `triggerScope`: kotlin.String) : ChatActionOutcome()
+        
+    {
+        
+
         companion object
     }
     
 
     
+
+    
+    
+
+
     companion object
 }
 
@@ -3937,7 +5047,7 @@ public object FfiConverterTypeChatActionOutcome : FfiConverterRustBuffer<ChatAct
         }
     }
 
-    override fun allocationSize(value: ChatActionOutcome) = when(value) {
+    override fun allocationSize(value: ChatActionOutcome): ULong = when(value) {
         is ChatActionOutcome.PaymentReady -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
@@ -3994,6 +5104,10 @@ enum class ChatCardAction {
     PAY_NOW,
     REMIND_LATER,
     SUPPRESS_SIMILAR;
+
+    
+
+
     companion object
 }
 
@@ -4022,20 +5136,33 @@ public object FfiConverterTypeChatCardAction: FfiConverterRustBuffer<ChatCardAct
 sealed class CommandExecutionOutcome {
     
     data class PendingPaymentCreated(
-        val `pendingTx`: PendingTransaction, 
-        val `summaryRu`: kotlin.String) : CommandExecutionOutcome() {
+        val `pendingTx`: uniffi.argon_core.PendingTransaction, 
+        val `summaryRu`: kotlin.String) : CommandExecutionOutcome()
+        
+    {
+        
+
         companion object
     }
     
     data class SpendSummaryReport(
         val `category`: kotlin.String, 
         val `totalAmountTiyin`: kotlin.Long, 
-        val `summaryRu`: kotlin.String) : CommandExecutionOutcome() {
+        val `summaryRu`: kotlin.String) : CommandExecutionOutcome()
+        
+    {
+        
+
         companion object
     }
     
 
     
+
+    
+    
+
+
     companion object
 }
 
@@ -4058,7 +5185,7 @@ public object FfiConverterTypeCommandExecutionOutcome : FfiConverterRustBuffer<C
         }
     }
 
-    override fun allocationSize(value: CommandExecutionOutcome) = when(value) {
+    override fun allocationSize(value: CommandExecutionOutcome): ULong = when(value) {
         is CommandExecutionOutcome.PendingPaymentCreated -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
@@ -4104,9 +5231,13 @@ public object FfiConverterTypeCommandExecutionOutcome : FfiConverterRustBuffer<C
 sealed class CommandProposal {
     
     data class PaymentProposed(
-        val `pendingTx`: PendingTransaction, 
+        val `pendingTx`: uniffi.argon_core.PendingTransaction, 
         val `summaryRu`: kotlin.String, 
-        val `tier`: ParseTier) : CommandProposal() {
+        val `tier`: uniffi.argon_core.ParseTier) : CommandProposal()
+        
+    {
+        
+
         companion object
     }
     
@@ -4114,15 +5245,23 @@ sealed class CommandProposal {
         val `category`: kotlin.String, 
         val `totalAmountTiyin`: kotlin.Long, 
         val `summaryRu`: kotlin.String, 
-        val `tier`: ParseTier) : CommandProposal() {
+        val `tier`: uniffi.argon_core.ParseTier) : CommandProposal()
+        
+    {
+        
+
         companion object
     }
     
     data class Disambiguation(
         val `alias`: kotlin.String, 
-        val `candidates`: List<ContactCandidate>, 
+        val `candidates`: List<uniffi.argon_core.ContactCandidate>, 
         val `amountTiyin`: kotlin.Long, 
-        val `tier`: ParseTier) : CommandProposal() {
+        val `tier`: uniffi.argon_core.ParseTier) : CommandProposal()
+        
+    {
+        
+
         companion object
     }
     
@@ -4134,17 +5273,30 @@ sealed class CommandProposal {
         val `amountTiyin`: kotlin.Long, 
         val `dueDayOfMonth`: kotlin.Int, 
         val `summaryRu`: kotlin.String, 
-        val `tier`: ParseTier) : CommandProposal() {
+        val `tier`: uniffi.argon_core.ParseTier) : CommandProposal()
+        
+    {
+        
+
         companion object
     }
     
     data class NeedsClarification(
-        val `questionRu`: kotlin.String) : CommandProposal() {
+        val `questionRu`: kotlin.String) : CommandProposal()
+        
+    {
+        
+
         companion object
     }
     
 
     
+
+    
+    
+
+
     companion object
 }
 
@@ -4188,7 +5340,7 @@ public object FfiConverterTypeCommandProposal : FfiConverterRustBuffer<CommandPr
         }
     }
 
-    override fun allocationSize(value: CommandProposal) = when(value) {
+    override fun allocationSize(value: CommandProposal): ULong = when(value) {
         is CommandProposal.PaymentProposed -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
@@ -4281,6 +5433,89 @@ public object FfiConverterTypeCommandProposal : FfiConverterRustBuffer<CommandPr
             is CommandProposal.NeedsClarification -> {
                 buf.putInt(5)
                 FfiConverterString.write(value.`questionRu`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+sealed class ConfirmTransferOutcome {
+    
+    data class DemoExecuted(
+        val `receipt`: uniffi.argon_core.TransactionReceipt) : ConfirmTransferOutcome()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class SmartHandoff(
+        val `instruction`: uniffi.argon_core.HandoffInstruction) : ConfirmTransferOutcome()
+        
+    {
+        
+
+        companion object
+    }
+    
+
+    
+
+    
+    
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeConfirmTransferOutcome : FfiConverterRustBuffer<ConfirmTransferOutcome>{
+    override fun read(buf: ByteBuffer): ConfirmTransferOutcome {
+        return when(buf.getInt()) {
+            1 -> ConfirmTransferOutcome.DemoExecuted(
+                FfiConverterTypeTransactionReceipt.read(buf),
+                )
+            2 -> ConfirmTransferOutcome.SmartHandoff(
+                FfiConverterTypeHandoffInstruction.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: ConfirmTransferOutcome): ULong = when(value) {
+        is ConfirmTransferOutcome.DemoExecuted -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterTypeTransactionReceipt.allocationSize(value.`receipt`)
+            )
+        }
+        is ConfirmTransferOutcome.SmartHandoff -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterTypeHandoffInstruction.allocationSize(value.`instruction`)
+            )
+        }
+    }
+
+    override fun write(value: ConfirmTransferOutcome, buf: ByteBuffer) {
+        when(value) {
+            is ConfirmTransferOutcome.DemoExecuted -> {
+                buf.putInt(1)
+                FfiConverterTypeTransactionReceipt.write(value.`receipt`, buf)
+                Unit
+            }
+            is ConfirmTransferOutcome.SmartHandoff -> {
+                buf.putInt(2)
+                FfiConverterTypeHandoffInstruction.write(value.`instruction`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -4437,6 +5672,9 @@ sealed class CoreException: kotlin.Exception() {
             get() = ""
     }
     
+
+    
+
 
     companion object ErrorHandler : UniffiRustCallStatusErrorHandler<CoreException> {
         override fun lift(error_buf: RustBuffer.ByValue): CoreException = FfiConverterTypeCoreError.lift(error_buf)
@@ -4699,14 +5937,22 @@ sealed class IngestOutcome {
     data class RecordedExpense(
         val `transactionId`: kotlin.String, 
         val `amountTiyin`: kotlin.Long, 
-        val `category`: kotlin.String) : IngestOutcome() {
+        val `category`: kotlin.String) : IngestOutcome()
+        
+    {
+        
+
         companion object
     }
     
     data class DetectedIncomingBill(
         val `chatItemId`: kotlin.String, 
         val `merchant`: kotlin.String, 
-        val `amountTiyin`: kotlin.Long) : IngestOutcome() {
+        val `amountTiyin`: kotlin.Long) : IngestOutcome()
+        
+    {
+        
+
         companion object
     }
     
@@ -4721,6 +5967,11 @@ sealed class IngestOutcome {
     
 
     
+
+    
+    
+
+
     companion object
 }
 
@@ -4747,7 +5998,7 @@ public object FfiConverterTypeIngestOutcome : FfiConverterRustBuffer<IngestOutco
         }
     }
 
-    override fun allocationSize(value: IngestOutcome) = when(value) {
+    override fun allocationSize(value: IngestOutcome): ULong = when(value) {
         is IngestOutcome.RecordedExpense -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
@@ -4831,17 +6082,30 @@ sealed class LlmStatus {
     
     
     data class Ready(
-        val `modelId`: kotlin.String) : LlmStatus() {
+        val `modelId`: kotlin.String) : LlmStatus()
+        
+    {
+        
+
         companion object
     }
     
     data class Failed(
-        val `reason`: kotlin.String) : LlmStatus() {
+        val `reason`: kotlin.String) : LlmStatus()
+        
+    {
+        
+
         companion object
     }
     
 
     
+
+    
+    
+
+
     companion object
 }
 
@@ -4863,7 +6127,7 @@ public object FfiConverterTypeLlmStatus : FfiConverterRustBuffer<LlmStatus>{
         }
     }
 
-    override fun allocationSize(value: LlmStatus) = when(value) {
+    override fun allocationSize(value: LlmStatus): ULong = when(value) {
         is LlmStatus.NotLoaded -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
@@ -4927,6 +6191,10 @@ enum class ModelKind {
     STT,
     VAD,
     SPEAKER_EMBEDDING;
+
+    
+
+
     companion object
 }
 
@@ -4959,12 +6227,21 @@ sealed class ParseTier {
     
     data class Tier1(
         val `modelId`: kotlin.String, 
-        val `latencyMs`: kotlin.UInt) : ParseTier() {
+        val `latencyMs`: kotlin.UInt) : ParseTier()
+        
+    {
+        
+
         companion object
     }
     
 
     
+
+    
+    
+
+
     companion object
 }
 
@@ -4983,7 +6260,7 @@ public object FfiConverterTypeParseTier : FfiConverterRustBuffer<ParseTier>{
         }
     }
 
-    override fun allocationSize(value: ParseTier) = when(value) {
+    override fun allocationSize(value: ParseTier): ULong = when(value) {
         is ParseTier.Tier0 -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
@@ -5024,13 +6301,21 @@ sealed class ParsedCommandIntent {
     
     data class Transfer(
         val `recipientAliasRu`: kotlin.String, 
-        val `amountTiyin`: kotlin.Long) : ParsedCommandIntent() {
+        val `amountTiyin`: kotlin.Long) : ParsedCommandIntent()
+        
+    {
+        
+
         companion object
     }
     
     data class PayBill(
         val `billQueryRu`: kotlin.String, 
-        val `amountTiyin`: kotlin.Long) : ParsedCommandIntent() {
+        val `amountTiyin`: kotlin.Long) : ParsedCommandIntent()
+        
+    {
+        
+
         companion object
     }
     
@@ -5038,17 +6323,30 @@ sealed class ParsedCommandIntent {
         val `title`: kotlin.String, 
         val `category`: kotlin.String, 
         val `amountTiyin`: kotlin.Long, 
-        val `dueDayOfMonth`: kotlin.Int) : ParsedCommandIntent() {
+        val `dueDayOfMonth`: kotlin.Int) : ParsedCommandIntent()
+        
+    {
+        
+
         companion object
     }
     
     data class QuerySpend(
-        val `category`: kotlin.String) : ParsedCommandIntent() {
+        val `category`: kotlin.String) : ParsedCommandIntent()
+        
+    {
+        
+
         companion object
     }
     
 
     
+
+    
+    
+
+
     companion object
 }
 
@@ -5079,7 +6377,7 @@ public object FfiConverterTypeParsedCommandIntent : FfiConverterRustBuffer<Parse
         }
     }
 
-    override fun allocationSize(value: ParsedCommandIntent) = when(value) {
+    override fun allocationSize(value: ParsedCommandIntent): ULong = when(value) {
         is ParsedCommandIntent.Transfer -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
@@ -5150,15 +6448,213 @@ public object FfiConverterTypeParsedCommandIntent : FfiConverterRustBuffer<Parse
 
 
 
+
+enum class PaymentRailKind {
+    
+    MOCK_LEDGER,
+    CLICK,
+    PAYME,
+    UZUM,
+    TBC_UZ,
+    AVO_BANK,
+    PAYNET;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePaymentRailKind: FfiConverterRustBuffer<PaymentRailKind> {
+    override fun read(buf: ByteBuffer) = try {
+        PaymentRailKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: PaymentRailKind) = 4UL
+
+    override fun write(value: PaymentRailKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class RailMode {
+    
+    DEMO,
+    SMART_HANDOFF;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeRailMode: FfiConverterRustBuffer<RailMode> {
+    override fun read(buf: ByteBuffer) = try {
+        RailMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: RailMode) = 4UL
+
+    override fun write(value: RailMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+sealed class ReconcileResult {
+    
+    data class Confirmed(
+        val `pendingTxId`: kotlin.String, 
+        val `transactionId`: kotlin.String, 
+        val `bank`: kotlin.String, 
+        val `amountUzs`: kotlin.Long, 
+        val `amountTiyin`: kotlin.Long, 
+        val `newBalanceTiyin`: kotlin.Long) : ReconcileResult()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class DuplicateIgnored(
+        val `rawHash`: kotlin.String) : ReconcileResult()
+        
+    {
+        
+
+        companion object
+    }
+    
+    object NoMatch : ReconcileResult()
+    
+    
+
+    
+
+    
+    
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeReconcileResult : FfiConverterRustBuffer<ReconcileResult>{
+    override fun read(buf: ByteBuffer): ReconcileResult {
+        return when(buf.getInt()) {
+            1 -> ReconcileResult.Confirmed(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterLong.read(buf),
+                FfiConverterLong.read(buf),
+                FfiConverterLong.read(buf),
+                )
+            2 -> ReconcileResult.DuplicateIgnored(
+                FfiConverterString.read(buf),
+                )
+            3 -> ReconcileResult.NoMatch
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: ReconcileResult): ULong = when(value) {
+        is ReconcileResult.Confirmed -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`pendingTxId`)
+                + FfiConverterString.allocationSize(value.`transactionId`)
+                + FfiConverterString.allocationSize(value.`bank`)
+                + FfiConverterLong.allocationSize(value.`amountUzs`)
+                + FfiConverterLong.allocationSize(value.`amountTiyin`)
+                + FfiConverterLong.allocationSize(value.`newBalanceTiyin`)
+            )
+        }
+        is ReconcileResult.DuplicateIgnored -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`rawHash`)
+            )
+        }
+        is ReconcileResult.NoMatch -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: ReconcileResult, buf: ByteBuffer) {
+        when(value) {
+            is ReconcileResult.Confirmed -> {
+                buf.putInt(1)
+                FfiConverterString.write(value.`pendingTxId`, buf)
+                FfiConverterString.write(value.`transactionId`, buf)
+                FfiConverterString.write(value.`bank`, buf)
+                FfiConverterLong.write(value.`amountUzs`, buf)
+                FfiConverterLong.write(value.`amountTiyin`, buf)
+                FfiConverterLong.write(value.`newBalanceTiyin`, buf)
+                Unit
+            }
+            is ReconcileResult.DuplicateIgnored -> {
+                buf.putInt(2)
+                FfiConverterString.write(value.`rawHash`, buf)
+                Unit
+            }
+            is ReconcileResult.NoMatch -> {
+                buf.putInt(3)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
 sealed class SpeakerDecision {
     
     data class Owner(
-        val `score`: kotlin.Float) : SpeakerDecision() {
+        val `score`: kotlin.Float) : SpeakerDecision()
+        
+    {
+        
+
         companion object
     }
     
     data class NotOwner(
-        val `score`: kotlin.Float) : SpeakerDecision() {
+        val `score`: kotlin.Float) : SpeakerDecision()
+        
+    {
+        
+
         companion object
     }
     
@@ -5170,6 +6666,11 @@ sealed class SpeakerDecision {
     
 
     
+
+    
+    
+
+
     companion object
 }
 
@@ -5191,7 +6692,7 @@ public object FfiConverterTypeSpeakerDecision : FfiConverterRustBuffer<SpeakerDe
         }
     }
 
-    override fun allocationSize(value: SpeakerDecision) = when(value) {
+    override fun allocationSize(value: SpeakerDecision): ULong = when(value) {
         is SpeakerDecision.Owner -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
@@ -5255,6 +6756,10 @@ enum class TxOrigin {
     TEXT,
     CHAT_SUGGESTION,
     RECURRING_REMINDER;
+
+    
+
+
     companion object
 }
 
@@ -5286,6 +6791,10 @@ enum class VoiceConfirmationDecision {
     CONFIRMED,
     CANCELLED,
     UNCLEAR;
+
+    
+
+
     companion object
 }
 
@@ -5323,38 +6832,7 @@ public interface ForeignLlm {
     companion object
 }
 
-// Magic number for the Rust proxy to call using the same mechanism as every other method,
-// to free the callback once it's dropped by Rust.
-internal const val IDX_CALLBACK_FREE = 0
-// Callback return codes
-internal const val UNIFFI_CALLBACK_SUCCESS = 0
-internal const val UNIFFI_CALLBACK_ERROR = 1
-internal const val UNIFFI_CALLBACK_UNEXPECTED_ERROR = 2
 
-/**
- * @suppress
- */
-public abstract class FfiConverterCallbackInterface<CallbackInterface: Any>: FfiConverter<CallbackInterface, Long> {
-    internal val handleMap = UniffiHandleMap<CallbackInterface>()
-
-    internal fun drop(handle: Long) {
-        handleMap.remove(handle)
-    }
-
-    override fun lift(value: Long): CallbackInterface {
-        return handleMap.get(value)
-    }
-
-    override fun read(buf: ByteBuffer) = lift(buf.getLong())
-
-    override fun lower(value: CallbackInterface) = handleMap.insert(value)
-
-    override fun allocationSize(value: CallbackInterface) = 8UL
-
-    override fun write(value: CallbackInterface, buf: ByteBuffer) {
-        buf.putLong(lower(value))
-    }
-}
 
 // Put the implementation in an object so we don't pollute the top-level namespace
 internal object uniffiCallbackInterfaceForeignLlm {
@@ -5384,9 +6862,16 @@ internal object uniffiCallbackInterfaceForeignLlm {
         }
     }
 
+    internal object uniffiClone: UniffiCallbackInterfaceClone {
+        override fun callback(handle: Long): Long {
+            return FfiConverterTypeForeignLlm.handleMap.clone(handle)
+        }
+    }
+
     internal var vtable = UniffiVTableCallbackInterfaceForeignLlm.UniffiByValue(
-        `infer`,
         uniffiFree,
+        uniffiClone,
+        `infer`,
     )
 
     // Registers the foreign callback with the Rust side.
@@ -5835,6 +7320,34 @@ public object FfiConverterSequenceTypeTransactionRecord: FfiConverterRustBuffer<
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeTransactionRecord.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeUzbekBankApp: FfiConverterRustBuffer<List<UzbekBankApp>> {
+    override fun read(buf: ByteBuffer): List<UzbekBankApp> {
+        val len = buf.getInt()
+        return List<UzbekBankApp>(len) {
+            FfiConverterTypeUzbekBankApp.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<UzbekBankApp>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeUzbekBankApp.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<UzbekBankApp>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeUzbekBankApp.write(it, buf)
         }
     }
 }

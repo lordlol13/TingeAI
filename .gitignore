@@ -1,11 +1,19 @@
 .toolchain/
 .models/
+.agents/
+skills/
 target/
 *.pdb
 *.db
 *.sqlite
 *.gguf
 *.onnx
+
+# Native JNI libraries: rebuild from Rust via scripts/build-android-core.sh
+# or Windows .toolchain/env.bat (or store release binaries in Git LFS / CI artifacts).
+# Note: already-tracked android/app/src/main/jniLibs/arm64-v8a/libargon_core.so
+# stays unaffected by this ignore rule until migrated to LFS or build artifacts.
+*.so
 
 # Compiled class & log files
 *.class
@@ -22,15 +30,22 @@ target/
 hs_err_pid*
 replay_pid*
 .kotlin/
+android/.kotlin/
 
-# Android local and build files
+# Android local, build, and release signing files
 local.properties
 .gradle/
 build/
 **/build/
 *.hprof
+*.apk
+*.aab
+*.jks
+*.keystore
 
-# Temporary files
+# OS & temporary files
+.DS_Store
+Thumbs.db
 *.png.tmp
 crop_*.png
 current_view.png

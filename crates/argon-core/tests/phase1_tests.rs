@@ -6,12 +6,14 @@ use argon_core::card::{
 use argon_core::chat_engine::{evaluate_deterministic_triggers, handle_chat_card_action};
 use argon_core::config::AppConfigs;
 use argon_core::contacts::{add_contact_with_aliases, resolve_recipient_by_alias};
+use argon_core::ecdsa_p256::derive_spki_and_sign_for_test;
 use argon_core::error::CoreError;
 use argon_core::parser::{ingest_notification, verify_amount_in_text};
 use argon_core::rails::MockLedgerRail;
 use argon_core::storage::EncryptedStorage;
 use argon_core::tx_pipeline::{
     confirm_and_execute_tx, create_transfer_proposal, create_transfer_proposal_by_contact_id,
+    register_confirmation_public_key,
 };
 use argon_core::types::{
     AuthProof, CardNetwork, ChatActionOutcome, ChatCardAction, IngestOutcome, TxOrigin,
@@ -322,6 +324,11 @@ fn test_disambiguation_payload_hash_mismatch_biometric_required_and_atomic_tx() 
     );
     assert!(matches!(rejected_voice, Err(CoreError::BiometricRequired)));
 
+    let secret_key = [0x41u8; 32];
+    let (spki_der, high_sig_der) =
+        derive_spki_and_sign_for_test(&secret_key, high_value.payload_hash.as_bytes());
+    register_confirmation_public_key(storage.conn(), &spki_der).unwrap();
+
     let biometric_ok = confirm_and_execute_tx(
         storage.conn_mut(),
         &cfg.limits,
@@ -329,7 +336,7 @@ fn test_disambiguation_payload_hash_mismatch_biometric_required_and_atomic_tx() 
         &high_value.id,
         AuthProof::BiometricOrButtonConfirmed {
             signed_payload_hash: high_value.payload_hash,
-            keystore_signature_hex: "ui_confirmed_token".to_string(),
+            keystore_signature_hex: hex::encode(high_sig_der),
         },
         1_700_000_026,
     )
@@ -654,12 +661,17 @@ fn test_figma_multi_card_wallet_switching_and_transactions() {
             now_ts + 20,
         )
         .unwrap();
+    let secret_key = [0x42u8; 32];
+    let (spki_der, prop_sig_der) =
+        derive_spki_and_sign_for_test(&secret_key, prop.payload_hash.as_bytes());
+    core.register_confirmation_public_key(spki_der).unwrap();
+
     let out_receipt = core
         .confirm_and_execute_tx(
             prop.id,
             AuthProof::BiometricOrButtonConfirmed {
                 signed_payload_hash: prop.payload_hash,
-                keystore_signature_hex: "pay_screen_send_btn".to_string(),
+                keystore_signature_hex: hex::encode(prop_sig_der),
             },
             now_ts + 21,
         )
@@ -790,7 +802,12 @@ fn test_f0_10_schema_migration_user_version_v1() {
         assert_eq!(storage.user_version().unwrap(), 1);
     }
 
-    let _ = std::fs::remove_file(tmp_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = tmp_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(sidecar);
+    }
 }
 
 #[test]
@@ -882,6 +899,12 @@ fn test_f0_13_payment_safety_invariants() {
     assert!(matches!(empty_sig_res, Err(CoreError::AuthProofInvalid)));
 
     // 3. Успешное подтверждение и защита от повторного исполнения (PendingTxInvalidStatus)
+    let secret_key = [0x43u8; 32];
+    let (spki_der, valid_sig_der) =
+        derive_spki_and_sign_for_test(&secret_key, pending_valid.payload_hash.as_bytes());
+    register_confirmation_public_key(storage.conn(), &spki_der).unwrap();
+    let valid_sig_hex = hex::encode(valid_sig_der);
+
     let ok_res = confirm_and_execute_tx(
         storage.conn_mut(),
         &cfg.limits,
@@ -889,7 +912,7 @@ fn test_f0_13_payment_safety_invariants() {
         &pending_valid.id,
         AuthProof::BiometricOrButtonConfirmed {
             signed_payload_hash: pending_valid.payload_hash.clone(),
-            keystore_signature_hex: "valid_sig_hex".to_string(),
+            keystore_signature_hex: valid_sig_hex.clone(),
         },
         now_ts + 16,
     );
@@ -902,7 +925,7 @@ fn test_f0_13_payment_safety_invariants() {
         &pending_valid.id,
         AuthProof::BiometricOrButtonConfirmed {
             signed_payload_hash: pending_valid.payload_hash,
-            keystore_signature_hex: "valid_sig_hex".to_string(),
+            keystore_signature_hex: valid_sig_hex,
         },
         now_ts + 17,
     );
@@ -1060,6 +1083,13 @@ mod experimental_tests {
         .expect("Must suggest saving excess balance");
         assert_eq!(suggestion.suggested_transfer_tiyin, 60_000_000);
 
+        let secret_key = [0x44u8; 32];
+        let (spki_der, savings_sig_der) = derive_spki_and_sign_for_test(
+            &secret_key,
+            suggestion.pending_tx.payload_hash.as_bytes(),
+        );
+        register_confirmation_public_key(storage.conn(), &spki_der).unwrap();
+
         let rail = MockLedgerRail::new(0);
         confirm_and_execute_tx(
             storage.conn_mut(),
@@ -1068,7 +1098,7 @@ mod experimental_tests {
             &suggestion.pending_tx.id,
             AuthProof::BiometricOrButtonConfirmed {
                 signed_payload_hash: suggestion.pending_tx.payload_hash,
-                keystore_signature_hex: "sig_savings_1".to_string(),
+                keystore_signature_hex: hex::encode(savings_sig_der),
             },
             now_ts + 5,
         )
@@ -1095,6 +1125,8 @@ mod experimental_tests {
         };
         assert!(inv_tx.requires_biometric);
 
+        let (_, inv_sig_der) =
+            derive_spki_and_sign_for_test(&secret_key, inv_tx.payload_hash.as_bytes());
         confirm_and_execute_tx(
             storage.conn_mut(),
             &cfg.limits,
@@ -1102,7 +1134,7 @@ mod experimental_tests {
             &inv_tx.id,
             AuthProof::BiometricOrButtonConfirmed {
                 signed_payload_hash: inv_tx.payload_hash,
-                keystore_signature_hex: "sig_invest_1".to_string(),
+                keystore_signature_hex: hex::encode(inv_sig_der),
             },
             now_ts + 15,
         )

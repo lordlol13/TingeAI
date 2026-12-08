@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# scripts/checks.sh — автоматические проверки качества и инвариантов TingeAI (Argon)
-# Согласно docs/MASTER_PLAN.md §6.1 и §6.2.
+# scripts/checks.sh — automated quality, security invariant, and Web UI checks for TingeAI (Argon)
+# Mirrors scripts/checks.ps1 and .github/workflows/ci.yml (docs/MASTER_PLAN.md §6.1 & §6.2).
+# Usage: ./scripts/checks.sh [--with-llm]
 
 set -euo pipefail
 
@@ -9,28 +10,52 @@ cd "$REPO_ROOT"
 
 source "$REPO_ROOT/scripts/env.sh"
 
-echo "==> [1/6] Running cargo test --workspace (MVP default features)..."
-cargo test --workspace
+FEATURE_FLAGS=(--no-default-features)
+if [[ "${1:-}" == "--with-llm" ]]; then
+    FEATURE_FLAGS=()
+fi
 
-echo "==> [2/6] Running cargo test --workspace --features experimental..."
-cargo test --workspace --features experimental
+echo "==> [1/7] Running cargo test --workspace (${FEATURE_FLAGS[*]:-default llm})..."
+cargo test --workspace "${FEATURE_FLAGS[@]}"
 
-echo "==> [3/6] Running cargo clippy --workspace --all-targets -- -D warnings..."
-cargo clippy --workspace --all-targets -- -D warnings
+echo "==> [2/7] Running cargo test --workspace --features experimental..."
+cargo test --workspace "${FEATURE_FLAGS[@]}" --features experimental
 
-echo "==> [4/6] Running cargo clippy --workspace --all-targets --features experimental -- -D warnings..."
-cargo clippy --workspace --all-targets --features experimental -- -D warnings
+echo "==> [3/7] Running cargo clippy --workspace --all-targets -- -D warnings..."
+cargo clippy --workspace --all-targets "${FEATURE_FLAGS[@]}" -- -D warnings
 
-echo "==> [5/6] Running llm_bench on fixtures/llm_eval_ru.jsonl..."
-cargo run --quiet --bin llm_bench
+echo "==> [4/7] Running cargo clippy --workspace --all-targets --features experimental -- -D warnings..."
+cargo clippy --workspace --all-targets "${FEATURE_FLAGS[@]}" --features experimental -- -D warnings
 
-echo "==> [6/6] Checking static invariants (I-01..I-12)..."
-if grep -E "Invest|SavingsGoal|scanBill" bindings/kotlin/uniffi/argon_core/argon_core.kt >/dev/null 2>&1; then
-    echo "FAIL [F0.6]: Experimental symbols leaked into bindings/kotlin/uniffi/argon_core/argon_core.kt" >&2
+echo "==> [5/7] Running llm_bench and argon_wallet_server --check..."
+cargo run --quiet "${FEATURE_FLAGS[@]}" --bin llm_bench
+cargo run --quiet "${FEATURE_FLAGS[@]}" --bin argon_wallet_server -- --check
+
+echo "==> [6/7] Checking Web UI scripts (JS syntax & zero-XSS DOM sinks)..."
+if command -v node >/dev/null 2>&1; then
+    for js_file in ui/*.js; do
+        node --check "$js_file"
+    done
+else
+    echo "NOTE: node not found in PATH; skipping JS syntax check (running zero-XSS sink check)." >&2
+fi
+XSS_SINK_REGEX='(\.[[:space:]]*(innerHTML|outerHTML|insertAdjacentHTML)\b|\[[[:space:]]*["'"'"'](innerHTML|outerHTML|insertAdjacentHTML)["'"'"'][[:space:]]*\])'
+if grep -rn -E "$XSS_SINK_REGEX" ui/*.js >/dev/null 2>&1; then
+    echo "FAIL [Web XSS]: Unsafe HTML sink found in ui/*.js" >&2
     exit 1
 fi
+
+echo "==> [7/7] Checking static invariants (I-01..I-12) and config sync..."
+for binding in \
+    bindings/kotlin/uniffi/argon_core/argon_core.kt \
+    android/app/src/main/java/uniffi/argon_core/argon_core.kt; do
+    if [[ -f "$binding" ]] && grep -E "Invest|SavingsGoal|scanBill" "$binding" >/dev/null 2>&1; then
+        echo "FAIL [F0.6]: Experimental symbols leaked into $binding" >&2
+        exit 1
+    fi
+done
 if grep -rn "RecurringAuto" crates/ >/dev/null 2>&1; then
-    echo "FAIL [F0.12]: RecurringAuto found in crates/" >&2
+    echo "FAIL [I-01/F0.12]: RecurringAuto found in crates/" >&2
     exit 1
 fi
 if grep -E "READ_SMS|READ_CONTACTS" android/app/src/main/AndroidManifest.xml >/dev/null 2>&1; then
@@ -41,5 +66,18 @@ if grep -rn -E "llm_load|llmLoad" android/app/src/main/java/uz/tingeai/argon/not
     echo "FAIL [I-06]: llm_load/llmLoad referenced in NotificationListenerService package" >&2
     exit 1
 fi
+
+for asset_cfg in android/app/src/main/assets/config/*.json; do
+    name="$(basename "$asset_cfg")"
+    root_cfg="config/$name"
+    if [[ ! -f "$root_cfg" ]]; then
+        echo "FAIL [Config Sync]: Missing $root_cfg matching $asset_cfg" >&2
+        exit 1
+    fi
+    if ! diff -u --strip-trailing-cr "$root_cfg" "$asset_cfg"; then
+        echo "FAIL [Config Sync]: Drift detected between $root_cfg and $asset_cfg" >&2
+        exit 1
+    fi
+done
 
 echo "==> ALL CHECKS PASSED SUCCESSFULLY."

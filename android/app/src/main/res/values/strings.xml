@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tiyin</string>
+    <string name="splash_subtitle">Argon Vault • Fast &amp; Secure</string>
+    <string name="btn_retry">Повторить</string>
+    <string name="error_dialog_title">Ошибка</string>
+    <string name="btn_ok">OK</string>
+    <string name="btn_cancel">Отмена</string>
+    <string name="btn_close">Закрыть</string>
+    <string name="btn_save">Сохранить</string>
+    <string name="btn_delete">Удалить</string>
+    <string name="btn_add">Добавить</string>
+    <string name="btn_back">← Назад</string>
+    <string name="demo_mode_badge">Демо-режим</string>
+
+    <!-- Accessibility descriptions -->
+    <string name="cd_back">Назад</string>
+    <string name="cd_close_banner">Закрыть уведомление</string>
+    <string name="cd_open_settings">Открыть настройки и приватность</string>
+    <string name="cd_search_transactions">Поиск по операциям</string>
+    <string name="cd_deposit">Пополнить карту</string>
+    <string name="cd_quick_parse">Быстрый разбор СМС или чека</string>
+    <string name="cd_pay_transfer">Перевести деньги</string>
+    <string name="cd_tab_wallet">Кошелёк</string>
+    <string name="cd_tab_transactions">История и расходы</string>
+    <string name="cd_tab_assistant">Ассистент Tiyin</string>
+    <string name="cd_tab_pay">Переводы</string>
+    <string name="cd_manage_contacts">Управление контактами</string>
+    <string name="cd_switch_card">Переключить карту</string>
+    <string name="cd_backspace">Удалить цифру</string>
+    <string name="cd_delete_contact">Удалить контакт</string>
+    <string name="cd_toggle_search">Поиск по истории</string>
+    <string name="cd_close_search">Закрыть поиск</string>
+    <string name="cd_filter_card">Фильтр по карте</string>
+    <string name="cd_voice_input">Голосовой ввод команды</string>
+    <string name="cd_pin_digit">Цифра %1$s</string>
+    <string name="cd_pin_biometric">Разблокировать по биометрии</string>
+
+    <!-- WalletScreen -->
+    <string name="wallet_settings_title">Сейф и приватность</string>
+    <string name="wallet_voice_owner_ready">Голос владельца ✓</string>
+    <string name="wallet_settings_subtitle">Настройки</string>
+    <string name="wallet_total_balance_demo">Общий баланс (Демо)</string>
+    <string name="wallet_monthly_spend">Траты за месяц: %1$s</string>
+    <string name="wallet_recent_transactions">Недавние операции</string>
+    <string name="wallet_all">Все</string>
+    <string name="wallet_pay_action">Оплатить</string>
+    <string name="wallet_empty_transactions">Операций пока нет. Пополните карту или расшарьте СМС чека.</string>
+    <string name="wallet_deposit_title">Демо-пополнение карты ••%1$s</string>
+    <string name="wallet_deposit_btn">Пополнить</string>
+    <string name="wallet_quick_parse_title">Быстрый разбор СМС / чека</string>
+    <string name="wallet_quick_parse_btn">Разобрать</string>
+
+    <!-- PayScreen -->
+    <string name="pay_title">Перевод</string>
+    <string name="pay_add_card_prompt">Добавьте карту для перевода</string>
+    <string name="pay_change_recipient">Сменить</string>
+    <string name="pay_no_contacts">Нет контактов — нажмите 👥 чтобы добавить</string>
+    <string name="pay_insufficient_funds">Недостаточно средств (Баланс: %1$s)</string>
+    <string name="pay_card_balance">Баланс карты: %1$s</string>
+    <string name="pay_add_comment">Добавить комментарий</string>
+    <string name="pay_comment_label">Комментарий к переводу</string>
+    <string name="pay_send_amount">Отправить %1$s</string>
+    <string name="pay_select_recipient">Выберите получателя</string>
+    <string name="pay_contacts_title">Контакты получателей</string>
+
+    <!-- TransactionsScreen -->
+    <string name="transactions_title">История и расходы</string>
+    <string name="transactions_search_placeholder">Поиск: получатель, категория, последние 4 цифры</string>
+    <string name="transactions_search_reset">Сброс</string>
+    <string name="transactions_all_cards">Все карты</string>
+    <string name="transactions_monthly_header">Расходы за месяц (UTC+5)</string>
+    <string name="transactions_inflow">Поступление</string>
+    <string name="transactions_empty_query">По запросу «%1$s» транзакций не найдено</string>
+    <string name="transactions_empty_filter">Нет операций по выбранному фильтру карты</string>
+
+    <!-- AssistantScreen -->
+    <string name="assistant_title">Ассистент Tiyin</string>
+    <string name="assistant_source_label">Источник сообщения:</string>
+    <string name="assistant_presets_label">Быстрые сценарии (RU):</string>
+    <string name="assistant_input_label">Команда или текст сообщения</string>
+    <string name="assistant_recognize">Распознать</string>
+    <string name="assistant_voice_btn">🎤 Голос</string>
+    <string name="assistant_stt_privacy_note">Используется системный STT с приоритетом офлайн-распознавания; локальный Whisper/Sherpa-ONNX запланирован</string>
+    <string name="assistant_voice_confirm_title">Голосовое подтверждение</string>
+    <string name="assistant_proactive_header">Проактивные уведомления и счета (%1$d)</string>
+    <string name="assistant_refresh">Обновить</string>
+    <string name="assistant_recurring_header">Регулярные напоминания о счетах (%1$d)</string>
+
+    <!-- SettingsPrivacyScreen -->
+    <string name="settings_title">Приватность и Сейф</string>
+    <string name="settings_vault_title">Argon Encrypted Vault</string>
+    <string name="settings_vault_desc">Шифрование БД (AES-256) + ключи ECDSA P-256 в Android Keystore • Исключено из облачного бэкапа.</string>
+    <string name="settings_app_lock_title">Блокировка приложения (6-значный PIN)</string>
+    <string name="settings_app_lock_enabled">Статус: PIN установлен локально (PBKDF2-HMAC-SHA256)</string>
+    <string name="settings_app_lock_disabled">Статус: Демо-режим без PIN — установите 6-значный PIN для защиты входа</string>
+    <string name="settings_app_lock_set_btn">Установить PIN</string>
+    <string name="settings_app_lock_change_btn">Сменить PIN</string>
+    <string name="settings_app_lock_clear_btn">Отключить PIN</string>
+    <string name="settings_app_lock_now_btn">Заблокировать</string>
+    <string name="settings_app_lock_dialog_set">Установить 6-значный PIN</string>
+    <string name="settings_app_lock_dialog_change">Сменить 6-значный PIN</string>
+    <string name="settings_app_lock_dialog_clear">Отключить PIN-код</string>
+    <string name="settings_app_lock_current_pin">Текущий 6-значный PIN</string>
+    <string name="settings_app_lock_new_pin">Новый 6-значный PIN</string>
+    <string name="settings_app_lock_confirm_pin">Повторите новый PIN</string>
+    <string name="settings_cards_header">Банковские карты (%1$d)</string>
+    <string name="settings_add_card_btn">+ Карта</string>
+    <string name="settings_speaker_title">Голос владельца (Speaker Verification F8)</string>
+    <string name="settings_speaker_disclaimer">Фильтр удобства против посторонних команд рядом с телефоном. НИКОГДА не заменяет биометрию и PIN при подтверждении платежей.</string>
+    <string name="settings_speaker_heuristic_badge">Эвристический локальный эмбеддер для демо; ONNX WeSpeaker CAM++ запланирован</string>
+    <string name="settings_notif_title">Мониторинг банковских уведомлений</string>
+    <string name="settings_os_settings_btn">Настройки ОС</string>
+    <string name="settings_demo_sms_btn">Демо-SMS чек</string>
+    <string name="settings_network_title">Журнал сети и локальные модели</string>
+    <string name="settings_delete_models_btn">Удалить модели</string>
+    <string name="settings_wipe_all_btn">Стереть все данные</string>
+    <string name="settings_wipe_confirm_title">Стереть все данные?</string>
+    <string name="settings_wipe_confirm_btn">Стереть</string>
+    <string name="settings_rail_mode_title">Режим переводов</string>
+    <string name="settings_rail_mode_demo">Демо-режим (Mock)</string>
+    <string name="settings_rail_mode_smart">Реальный перевод (Через банк)</string>
+    <string name="settings_rail_mode_demo_desc">Переводы выполняются мгновенно во внутреннем демо-реестре без открытия банковских приложений.</string>
+    <string name="settings_rail_mode_smart_desc">Копирование реквизитов, запуск выбранного банка Узбекистана и автоподтверждение по уведомлению.</string>
+
+    <!-- Smart Bank Handoff & Bank Picker -->
+    <string name="bank_picker_title">Выберите банк для перевода</string>
+    <string name="bank_picker_subtitle">Реквизиты скопированы в буфер · %1$s</string>
+    <string name="bank_picker_target_missing">Приложение %1$s не установлено. Выберите установленный банк или откройте Google Play:</string>
+    <string name="bank_picker_none_installed">Ни одно из поддерживаемых банковских приложений не установлено.</string>
+    <string name="bank_picker_open_app">Открыть</string>
+    <string name="bank_picker_google_play">Открыть %1$s в Google Play</string>
+
+    <!-- PinLockScreen -->
+    <string name="pin_unlock_title">Вход в Tiyin</string>
+    <string name="pin_unlock_subtitle">Введите 6-значный локальный PIN</string>
+    <string name="pin_setup_title">Защита кошелька</string>
+    <string name="pin_setup_subtitle">Задайте 6-значный PIN для локального входа (0 сетевых запросов)</string>
+    <string name="pin_confirm_subtitle">Повторите 6-значный PIN для подтверждения</string>
+    <string name="pin_mismatch_error">PIN-коды не совпадают. Попробуйте снова.</string>
+    <string name="pin_wrong_error">Неверный PIN-код. Попробуйте снова.</string>
+    <string name="pin_locked_out">Слишком много попыток. Подождите %1$d сек.</string>
+    <string name="pin_skip_demo">Пропустить (Демо-режим)</string>
+    <string name="pin_biometric_btn">Войти по биометрии</string>
+    <string name="pin_biometric_prompt_title">Разблокировка Tiyin</string>
+    <string name="pin_biometric_prompt_subtitle">Подтвердите личность для входа в сейф</string>
+    <string name="pin_reset_input">Сбросить</string>
+</resources>

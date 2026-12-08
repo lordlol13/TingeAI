@@ -2,8 +2,8 @@
 <html lang="ru">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>TingeAI Wallet — Figma Pixel-Perfect Prototype</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tiyin Wallet — Figma Pixel-Perfect Prototype</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Arimo:ital,wght@0,400;0,700;1,700&family=Inter:ital,wght@0,400;0,500;0,600;0,700;0,800;1,800&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Roboto:ital,wght@0,400;0,500;0,700;0,900;1,900&family=Share+Tech+Mono&display=swap" rel="stylesheet" />
@@ -19,7 +19,7 @@
     <!-- Верхняя панель управления и индикаторов прототипа -->
     <header class="prototype-control-bar">
       <div class="bar-left">
-        <span class="badge-brand">TingeAI × Figma</span>
+        <span class="badge-brand">Tiyin × Figma</span>
         <div class="engine-pill" id="engine-status-pill">
           <span class="status-indicator"></span>
           <span id="engine-status-text">ArgonCore Live</span>
@@ -34,18 +34,28 @@
 
       <div class="bar-right">
         <!-- Быстрый выбор одной из 5 карт -->
-        <div class="quick-card-swatches" id="quick-card-swatches">
-          <button type="button" class="swatch-btn active" data-card-idx="0" title="Uzum Bank (Purple)"><span style="background:#8b3dff"></span></button>
-          <button type="button" class="swatch-btn" data-card-idx="1" title="Kapitalbank (Gold)"><span style="background:#d18c26"></span></button>
-          <button type="button" class="swatch-btn" data-card-idx="2" title="Monix (Mint)"><span style="background:#75c8a8"></span></button>
-          <button type="button" class="swatch-btn" data-card-idx="3" title="TBC Bank (Teal)"><span style="background:#128b99"></span></button>
-          <button type="button" class="swatch-btn" data-card-idx="4" title="Tez (Black Metal)"><span style="background:#20211f"></span></button>
+        <div class="quick-card-swatches" id="quick-card-swatches" role="group" aria-label="Выбор карты">
+          <button type="button" class="swatch-btn active" data-card-idx="0" title="Uzum Bank (Purple)" aria-label="Uzum Bank Visa"><span style="background:#8b3dff"></span></button>
+          <button type="button" class="swatch-btn" data-card-idx="1" title="Kapitalbank (Gold)" aria-label="Kapitalbank Gold"><span style="background:#d18c26"></span></button>
+          <button type="button" class="swatch-btn" data-card-idx="2" title="Monix (Mint)" aria-label="Monix Visa"><span style="background:#75c8a8"></span></button>
+          <button type="button" class="swatch-btn" data-card-idx="3" title="TBC Bank (Teal)" aria-label="TBC Bank Visa"><span style="background:#128b99"></span></button>
+          <button type="button" class="swatch-btn" data-card-idx="4" title="Tez (Black Metal)" aria-label="Tez Metal Visa"><span style="background:#20211f"></span></button>
         </div>
-        <button type="button" id="btn-currency-toggle" class="currency-toggle-btn" title="Переключить валюту USD / UZS">
-          <span id="currency-mode-label">USD ($)</span>
+        <button type="button" id="btn-currency-toggle" class="currency-toggle-btn" title="Переключить валюту UZS / USD" aria-label="Переключить валюту UZS или USD">
+          <span id="currency-mode-label">UZS (сум)</span>
         </button>
       </div>
     </header>
+
+    <!-- Индикатор демо-режима и статуса приватности облачного ИИ -->
+    <div class="prototype-status-strip" role="status" aria-live="polite">
+      <span class="demo-mode-badge" id="demo-mode-badge" title="Локальный демо-режим с эфемерным ECDSA P-256 ключом">
+        DEMO MODE · ECDSA P-256
+      </span>
+      <span class="privacy-pill" id="privacy-status-pill" title="Сводка балансов не передаётся во внешний API без COARENA_SHARE_WALLET_CONTEXT=1">
+        🔒 Приватность: балансы скрыты
+      </span>
+    </div>
 
     <!-- Смартфон с точными пропорциями и геометрией Figma (394 × 852 px) -->
     <div class="phone-device-shell" id="phone-device">
@@ -82,8 +92,8 @@
             <!-- Заголовок "Balance" / Название активной карты при показе баланса карты -->
             <div class="balance-meta-header">
               <p class="balance-title-label" id="wallet-balance-label">Balance</p>
-              <div class="balance-main-amount" id="wallet-balance-amount" title="Нажмите, чтобы показать баланс активной карты на 2.5 сек">
-                $12,680.42
+              <div class="balance-main-amount currency-uzs" id="wallet-balance-amount" title="Нажмите, чтобы показать баланс активной карты на 2.5 сек">
+                20 350 000 сум
               </div>
               <!-- Бейдж месячного дохода (Figma Monthly performance: × 2.46% this month) -->
               <div class="monthly-performance-pill" id="monthly-performance-pill">
@@ -93,14 +103,14 @@
 
             <!-- Быстрые действия: 3 круглые кнопки (Figma node 49:424 / Image 1: ↗, QR, ↘) -->
             <div class="wallet-quick-actions-circles">
-              <button type="button" class="quick-circle-btn" id="btn-action-deposit" title="Deposit / Send">
-                <img src="assets/figma/arrow_up_right.svg" alt="Send" />
+              <button type="button" class="quick-circle-btn" id="btn-action-deposit" title="Пополнение карты" aria-label="Пополнение карты">
+                <img src="assets/figma/arrow_up_right.svg" alt="" />
               </button>
-              <button type="button" class="quick-circle-btn" id="btn-action-scan" title="Scan QR Code">
-                <img src="assets/figma/qr_scanner.svg" alt="Scan QR" />
+              <button type="button" class="quick-circle-btn" id="btn-action-scan" title="Сканер QR-кода" aria-label="Сканер QR-кода">
+                <img src="assets/figma/qr_scanner.svg" alt="" />
               </button>
-              <button type="button" class="quick-circle-btn" id="btn-action-withdraw" title="Withdraw / Receive">
-                <img src="assets/figma/arrow_down_right.svg" alt="Receive" />
+              <button type="button" class="quick-circle-btn" id="btn-action-withdraw" title="Перевод" aria-label="Перевести средства">
+                <img src="assets/figma/arrow_down_right.svg" alt="" />
               </button>
             </div>
           </div>
@@ -195,10 +205,10 @@
               <button type="button" class="btn-change-recipient" id="btn-change-recipient">Change</button>
             </div>
 
-            <!-- Сумма перевода (Payment amount: $2,101.70 / Balance: $126,887.09) -->
+            <!-- Сумма перевода (Payment amount) -->
             <div class="payment-amount-center">
-              <div class="huge-amount-text" id="pay-huge-amount-text">$2,101.70</div>
-              <div class="balance-subtitle-text" id="pay-balance-subtitle-text">Balance: $126,887.09</div>
+              <div class="huge-amount-text currency-uzs" id="pay-huge-amount-text">250 000 сум</div>
+              <div class="balance-subtitle-text" id="pay-balance-subtitle-text">Balance: 8 450 000 сум</div>
             </div>
 
             <!-- Поле заметки (Payment note: rounded-[18px] bg-[#f8f7f9] with message-square) -->
@@ -249,7 +259,7 @@
 
           <!-- Поле поиска по истории (появляется по клику на лупу) -->
           <div class="tx-search-input-wrap hidden" id="tx-search-input-wrap">
-            <input type="search" id="tx-filter-search-input" placeholder="Search by recipient or amount..." />
+            <input type="search" id="tx-filter-search-input" placeholder="Поиск по получателю или сумме..." aria-label="Поиск транзакций" />
           </div>
 
           <!-- Селектор карты (Selected account pill: Mastercard •••• 2872) -->
@@ -377,7 +387,7 @@
                   <div class="tx-card-info">
                     <div class="tx-card-title">Megogo</div>
                     <div class="tx-card-status">
-                      <span>Received</span>
+                      <span>Paid</span>
                       <img src="assets/figma/alarm_clock.svg" alt="" class="alarm-clock-icon" />
                     </div>
                   </div>
@@ -391,10 +401,10 @@
         <!-- ====================================================================
              НИЖНИЙ НАВИГАЦИОННЫЙ ДОК (Figma 49:507 / 45:3723 Navigation dock)
              ==================================================================== -->
-        <nav class="figma-navigation-dock" id="figma-navigation-dock">
+        <nav class="figma-navigation-dock" id="figma-navigation-dock" aria-label="Основная навигация">
           <div class="dock-pill-track">
             <!-- Таб 1: Wallet tab active (темная иконка с белой картой) -->
-            <button type="button" class="dock-nav-tab active" data-tab-screen="wallet" title="Wallet">
+            <button type="button" class="dock-nav-tab active" data-tab-screen="wallet" title="Wallet" aria-label="Кошелёк">
               <div class="dock-wallet-icon-box">
                 <div class="wallet-card-white-shape"></div>
                 <div class="wallet-card-slot-line"></div>
@@ -402,18 +412,18 @@
             </button>
 
             <!-- Таб 2: History tab (часы) -->
-            <button type="button" class="dock-nav-tab" data-tab-screen="transactions" title="Transactions">
-              <img src="assets/figma/history_tab.svg" alt="Transactions" class="dock-tab-svg" />
+            <button type="button" class="dock-nav-tab" data-tab-screen="transactions" title="Transactions" aria-label="История операций">
+              <img src="assets/figma/history_tab.svg" alt="" class="dock-tab-svg" />
             </button>
 
             <!-- Таб 3: Assistant tab (четырёхконечная звезда) -->
-            <button type="button" class="dock-nav-tab assistant-sparkle-tab" id="btn-open-assistant-dock" title="AI Assistant">
-              <img src="assets/figma/assistant_tab.svg" alt="Assistant" class="dock-tab-svg sparkle-icon" />
+            <button type="button" class="dock-nav-tab assistant-sparkle-tab" id="btn-open-assistant-dock" title="AI Assistant" aria-label="Открыть ИИ-ассистента">
+              <img src="assets/figma/assistant_tab.svg" alt="" class="dock-tab-svg sparkle-icon" />
             </button>
 
             <!-- Таб 4: Transfer tab (стрелки) -->
-            <button type="button" class="dock-nav-tab" data-tab-screen="pay" title="Pay / Transfer">
-              <img src="assets/figma/arrow_right_left_nav.svg" alt="Pay" class="dock-tab-svg" />
+            <button type="button" class="dock-nav-tab" data-tab-screen="pay" title="Pay / Transfer" aria-label="Перевод">
+              <img src="assets/figma/arrow_right_left_nav.svg" alt="" class="dock-tab-svg" />
             </button>
           </div>
         </nav>
@@ -422,20 +432,24 @@
         <div class="phone-gesture-bar"></div>
 
         <!-- ====================================================================
-             МОДАЛЬНАЯ ШТОРКА ИИ-АССИСТЕНТА TINGEAI
+             МОДАЛЬНАЯ ШТОРКА ИИ-АССИСТЕНТА TIYIN
              ==================================================================== -->
-        <div class="assistant-modal-backdrop hidden" id="assistant-modal-backdrop">
+        <div class="assistant-modal-backdrop hidden" id="assistant-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="assistant-sheet-title">
           <div class="assistant-bottom-sheet">
-            <div class="sheet-drag-handle"></div>
+            <div class="sheet-drag-handle" aria-hidden="true"></div>
             <div class="sheet-title-row">
               <div class="sheet-title-left">
                 <img src="assets/figma/assistant_tab.svg" alt="" class="sheet-sparkle-logo" />
                 <div>
-                  <h3>TingeAI Assistant</h3>
-                  <p class="sheet-sub">Русские финансовые команды Tier 0</p>
+                  <h3 id="assistant-sheet-title">Tiyin Assistant</h3>
+                  <p class="sheet-sub">Coarena AI · Gemini 3.8 Flash + ArgonCore</p>
                 </div>
               </div>
-              <button type="button" class="sheet-close-btn" id="btn-close-assistant">✕</button>
+              <button type="button" class="sheet-close-btn" id="btn-close-assistant" aria-label="Закрыть ассистента">✕</button>
+            </div>
+
+            <div class="sheet-privacy-note" id="assistant-privacy-note">
+              🔒 Приватный режим: балансы и номера карт скрыты от облачного API
             </div>
 
             <!-- Чипы быстрых команд -->
@@ -443,25 +457,28 @@
               <button type="button" class="cmd-pill-chip" data-preset="Узум, скинь папе 50 тысяч сум">«Скинь папе 50 000 сум»</button>
               <button type="button" class="cmd-pill-chip" data-preset="переведи маттео 150000 сум">«Переведи Маттео 150 000 сум»</button>
               <button type="button" class="cmd-pill-chip" data-preset="сколько я потратил в этом месяце">«Сколько я потратил в этом месяце?»</button>
+              <button type="button" class="cmd-pill-chip" data-preset="Дай краткий совет, как экономить с моих карт">«Совет по экономии»</button>
             </div>
 
             <!-- Поле ввода команды -->
             <div class="command-input-row">
-              <input type="text" id="assistant-text-input" placeholder="Введите команду на русском..." value="Узум, скинь папе 50 тысяч сум" />
+              <input type="text" id="assistant-text-input" placeholder="Введите команду на русском..." value="Узум, скинь папе 50 тысяч сум" aria-label="Команда для ассистента" />
               <button type="button" class="btn-execute-cmd" id="btn-execute-cmd">Отправить</button>
             </div>
 
             <!-- Результат разбора и подтверждение -->
-            <div class="assistant-response-area hidden" id="assistant-response-area"></div>
+            <div class="assistant-response-area hidden" id="assistant-response-area" aria-live="polite"></div>
           </div>
         </div>
 
         <!-- Всплывающий тост об успешной операции -->
-        <div class="toast-notification hidden" id="wallet-toast"></div>
+        <div class="toast-notification hidden" id="wallet-toast" role="status" aria-live="polite"></div>
       </div>
     </div>
   </div>
 
+  <script src="a2ui-renderer.js"></script>
+  <script src="gestures.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

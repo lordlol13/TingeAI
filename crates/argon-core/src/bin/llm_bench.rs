@@ -1,3 +1,5 @@
+#![allow(linker_messages)]
+
 //! Инструмент оценки `llm-bench` (F2.2, F2.4, F2.5 + живой Qwen3-1.7B GGUF бенчмарк):
 //! - В режиме по умолчанию прогоняет датасет `fixtures/llm_eval_ru.jsonl` через Tier 0 и валидатор v2.
 //! - При передаче `--live` или `--model <path.gguf>` загружает реальную модель Qwen3-1.7B-Q4_K_M.gguf
@@ -55,7 +57,6 @@ fn main() {
         for candidate in [
             ".models/Qwen3-1.7B-Q4_K_M.gguf",
             "../../.models/Qwen3-1.7B-Q4_K_M.gguf",
-            "T:\\.models\\Qwen3-1.7B-Q4_K_M.gguf",
         ] {
             if Path::new(candidate).exists() {
                 return candidate.to_string();
@@ -230,6 +231,7 @@ fn run_live_qwen3_bench(model_path: &str, n_ctx: u32, n_threads: u32, jsonl: boo
             LlmParams {
                 n_ctx,
                 n_threads,
+                n_threads_batch: 0,
                 max_tokens: 72,
                 temperature: 0.0,
             },

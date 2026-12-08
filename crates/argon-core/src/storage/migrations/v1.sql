@@ -56,6 +56,18 @@ CREATE TABLE IF NOT EXISTS transactions (
 CREATE INDEX IF NOT EXISTS idx_transactions_dedup
     ON transactions(amount_tiyin, card_last4, occurred_at);
 
+CREATE INDEX IF NOT EXISTS idx_transactions_outflow_occurred
+    ON transactions(direction, status, occurred_at);
+
+CREATE INDEX IF NOT EXISTS idx_transactions_occurred_desc
+    ON transactions(occurred_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_transactions_card_occurred
+    ON transactions(card_id, occurred_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_transactions_last4_occurred
+    ON transactions(card_last4, occurred_at DESC);
+
 CREATE TABLE IF NOT EXISTS ingest_events (
     id TEXT PRIMARY KEY,
     source_channel TEXT NOT NULL,
@@ -92,8 +104,35 @@ CREATE TABLE IF NOT EXISTS pending_transactions (
     payload_hash TEXT NOT NULL,
     status TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    target_bank TEXT NOT NULL DEFAULT '',
+    handoff_created_at_ms INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE INDEX IF NOT EXISTS idx_pending_tx_status
+    ON pending_transactions(status);
+
+CREATE INDEX IF NOT EXISTS idx_pending_tx_status_created
+    ON pending_transactions(status, handoff_created_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_pending_tx_source_card
+    ON pending_transactions(source_card_id);
+
+CREATE INDEX IF NOT EXISTS idx_pending_tx_recipient_contact
+    ON pending_transactions(recipient_contact_id);
+
+CREATE TABLE IF NOT EXISTS reconciled_notifications (
+    raw_hash TEXT PRIMARY KEY,
+    bank TEXT NOT NULL,
+    amount_uzs INTEGER NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    pending_tx_id TEXT REFERENCES pending_transactions(id) ON DELETE SET NULL,
+    transaction_id TEXT,
+    reconciled_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reconciled_notifications_pending_tx
+    ON reconciled_notifications(pending_tx_id);
 
 CREATE TABLE IF NOT EXISTS chat_items (
     id TEXT PRIMARY KEY,
@@ -109,6 +148,15 @@ CREATE TABLE IF NOT EXISTS chat_items (
     created_at INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_chat_items_status_remind
+    ON chat_items(status, remind_at);
+
+CREATE INDEX IF NOT EXISTS idx_chat_items_trigger_lookup
+    ON chat_items(trigger_kind, trigger_ref_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_chat_items_pending_tx
+    ON chat_items(pending_tx_id);
+
 CREATE TABLE IF NOT EXISTS suppressed_triggers (
     trigger_kind TEXT NOT NULL,
     trigger_scope TEXT NOT NULL,
@@ -123,6 +171,9 @@ CREATE TABLE IF NOT EXISTS network_log (
     bytes INTEGER NOT NULL,
     ts INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_network_log_ts_id
+    ON network_log(ts DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS models (
     id TEXT PRIMARY KEY,

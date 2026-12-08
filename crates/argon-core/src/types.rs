@@ -454,10 +454,22 @@ pub struct SpeakerProfileInfo {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct WalletSnapshot {
+    pub cards: Vec<Card>,
+    pub total_balance_tiyin: i64,
+    pub contacts: Vec<ContactRecord>,
+    pub transactions: Vec<TransactionRecord>,
+    pub recurring_bills: Vec<RecurringBill>,
+    pub chat_feed: Vec<ChatItem>,
+    pub active_chat_count: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, uniffi::Record)]
 pub struct LlmParams {
     pub n_ctx: u32,
     pub n_threads: u32,
+    pub n_threads_batch: u32,
     pub max_tokens: u32,
     pub temperature: f32,
 }
@@ -469,7 +481,7 @@ pub struct LlmInfo {
     pub n_ctx: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, uniffi::Record)]
 pub struct LlmRuntimeStats {
     pub model_id: String,
     pub model_size_bytes: u64,
@@ -480,6 +492,13 @@ pub struct LlmRuntimeStats {
     pub last_gen_ms: u32,
     pub last_total_ms: u32,
     pub last_rss_bytes: u64,
+    pub last_prompt_tokens: u32,
+    pub last_generated_tokens: u32,
+    pub last_decode_tok_per_sec: f64,
+    pub last_kv_partial_clear_ok: bool,
+    pub kv_fallback_count: u64,
+    pub kv_total_turns: u64,
+    pub kv_fallback_rate: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
@@ -536,4 +555,112 @@ pub struct ModelRecord {
     pub size_bytes: i64,
     pub license: String,
     pub registered_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum PaymentRailKind {
+    MockLedger,
+    Click,
+    Payme,
+    Uzum,
+    TbcUz,
+    AvoBank,
+    Paynet,
+}
+
+impl PaymentRailKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PaymentRailKind::MockLedger => "MOCK_LEDGER",
+            PaymentRailKind::Click => "CLICK",
+            PaymentRailKind::Payme => "PAYME",
+            PaymentRailKind::Uzum => "UZUM",
+            PaymentRailKind::TbcUz => "TBC_UZ",
+            PaymentRailKind::AvoBank => "AVO_BANK",
+            PaymentRailKind::Paynet => "PAYNET",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum RailMode {
+    Demo,
+    SmartHandoff,
+}
+
+impl RailMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RailMode::Demo => "DEMO",
+            RailMode::SmartHandoff => "SMART_HANDOFF",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "DEMO" => RailMode::Demo,
+            _ => RailMode::SmartHandoff,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct UzbekBankApp {
+    pub id: String,
+    pub display_name: String,
+    pub package_name: String,
+    pub deep_link_scheme: Option<String>,
+    pub fallback_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct HandoffInstruction {
+    pub pending_tx_id: String,
+    pub amount_uzs: i64,
+    pub amount_tiyin: i64,
+    pub target_bank: String,
+    pub recipient_label: String,
+    pub recipient_card_or_phone: String,
+    pub created_at_ms: i64,
+    pub deep_link_uri: Option<String>,
+    pub fallback_url: Option<String>,
+    pub package_name: String,
+    pub rail_mode: RailMode,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum ConfirmTransferOutcome {
+    DemoExecuted { receipt: TransactionReceipt },
+    SmartHandoff { instruction: HandoffInstruction },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum ReconcileResult {
+    Confirmed {
+        pending_tx_id: String,
+        transaction_id: String,
+        bank: String,
+        amount_uzs: i64,
+        amount_tiyin: i64,
+        new_balance_tiyin: i64,
+    },
+    DuplicateIgnored {
+        raw_hash: String,
+    },
+    NoMatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct ExternalPaymentHandoffPayload {
+    pub rail: PaymentRailKind,
+    pub pending_tx_id: String,
+    pub amount_tiyin: i64,
+    pub amount_uzs: i64,
+    pub recipient_display: String,
+    pub recipient_masked: String,
+    pub deep_link_uri: String,
+    pub fallback_url: String,
+    pub package_name: String,
+    pub payload_hash: String,
 }

@@ -7,16 +7,15 @@ package uz.tingeai.argon.util
 object Money {
     fun formatTiyinToUzs(tiyin: Long, includeCurrency: Boolean = true): String {
         val negative = tiyin < 0L
-        val absTiyin = if (negative) -tiyin else tiyin
-        val uzsWhole = absTiyin / 100L
+        // Делим до смены знака, чтобы избежать переполнения при Long.MIN_VALUE
+        val uzsWhole = if (negative) -(tiyin / 100L) else tiyin / 100L
         val grouped = formatWithSpaces(uzsWhole)
         val prefix = if (negative) "- " else ""
         return if (includeCurrency) "$prefix$grouped сум" else "$prefix$grouped"
     }
 
     fun formatSignedTiyin(tiyin: Long, isInflow: Boolean): String {
-        val absTiyin = if (tiyin < 0L) -tiyin else tiyin
-        val uzsWhole = absTiyin / 100L
+        val uzsWhole = if (tiyin < 0L) -(tiyin / 100L) else tiyin / 100L
         val grouped = formatWithSpaces(uzsWhole)
         val sign = if (isInflow) "+ " else "- "
         return "$sign$grouped сум"
@@ -24,12 +23,17 @@ object Money {
 
     fun formatWithSpaces(number: Long): String {
         val raw = number.toString()
-        val sb = StringBuilder()
-        for (i in raw.indices) {
-            if (i > 0 && (raw.length - i) % 3 == 0) {
+        val negative = raw.startsWith('-')
+        val digits = if (negative) raw.substring(1) else raw
+        val sb = StringBuilder(raw.length + digits.length / 3)
+        if (negative) {
+            sb.append('-')
+        }
+        for (i in digits.indices) {
+            if (i > 0 && (digits.length - i) % 3 == 0) {
                 sb.append(' ')
             }
-            sb.append(raw[i])
+            sb.append(digits[i])
         }
         return sb.toString()
     }

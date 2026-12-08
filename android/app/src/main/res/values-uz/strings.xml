@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tiyin</string>
+    <string name="splash_subtitle">Argon Vault • Tez va Xavfsiz</string>
+    <string name="btn_retry">Qayta urinish</string>
+    <string name="error_dialog_title">Xatolik</string>
+    <string name="btn_ok">OK</string>
+    <string name="btn_cancel">Bekor qilish</string>
+    <string name="btn_close">Yopish</string>
+    <string name="btn_save">Saqlash</string>
+    <string name="btn_delete">O\'chirish</string>
+    <string name="btn_add">Qo\'shish</string>
+    <string name="btn_back">← Orqaga</string>
+    <string name="demo_mode_badge">Demo-rejim</string>
+
+    <!-- Accessibility descriptions -->
+    <string name="cd_back">Orqaga</string>
+    <string name="cd_close_banner">Bildirishnomani yopish</string>
+    <string name="cd_open_settings">Sozlamalar va maxfiylikni ochish</string>
+    <string name="cd_search_transactions">Amallar bo\'yicha qidirish</string>
+    <string name="cd_deposit">Kartani to\'ldirish</string>
+    <string name="cd_quick_parse">SMS yoki chekni tez tahlil qilish</string>
+    <string name="cd_pay_transfer">Pul o\'tkazish</string>
+    <string name="cd_tab_wallet">Hamyon</string>
+    <string name="cd_tab_transactions">Tarix va xarajatlar</string>
+    <string name="cd_tab_assistant">Tiyin yordamchisi</string>
+    <string name="cd_tab_pay">O\'tkazmalar</string>
+    <string name="cd_manage_contacts">Kontaktlarni boshqarish</string>
+    <string name="cd_switch_card">Kartani almashtirish</string>
+    <string name="cd_backspace">Raqamni o\'chirish</string>
+    <string name="cd_delete_contact">Kontaktni o\'chirish</string>
+    <string name="cd_toggle_search">Tarix bo\'yicha qidirish</string>
+    <string name="cd_close_search">Qidiruvni yopish</string>
+    <string name="cd_filter_card">Karta bo\'yicha filtr</string>
+    <string name="cd_voice_input">Buyruqni ovoz bilan kiritish</string>
+    <string name="cd_pin_digit">Raqam %1$s</string>
+    <string name="cd_pin_biometric">Biometriya bilan ochish</string>
+
+    <!-- WalletScreen -->
+    <string name="wallet_settings_title">Seyf va maxfiylik</string>
+    <string name="wallet_voice_owner_ready">Egasi ovozi ✓</string>
+    <string name="wallet_settings_subtitle">Sozlamalar</string>
+    <string name="wallet_total_balance_demo">Umumiy balans (Demo)</string>
+    <string name="wallet_monthly_spend">Oylik xarajatlar: %1$s</string>
+    <string name="wallet_recent_transactions">So\'nggi amallar</string>
+    <string name="wallet_all">Barchasi</string>
+    <string name="wallet_pay_action">To\'lash</string>
+    <string name="wallet_empty_transactions">Hozircha amallar yo\'q. Kartani to\'ldiring yoki SMS chekni ulashing.</string>
+    <string name="wallet_deposit_title">Kartani demo-to\'ldirish ••%1$s</string>
+    <string name="wallet_deposit_btn">To\'ldirish</string>
+    <string name="wallet_quick_parse_title">SMS / chekni tez tahlil qilish</string>
+    <string name="wallet_quick_parse_btn">Tahlil qilish</string>
+
+    <!-- PayScreen -->
+    <string name="pay_title">O\'tkazma</string>
+    <string name="pay_add_card_prompt">O\'tkazma uchun karta qo\'shing</string>
+    <string name="pay_change_recipient">Almashtirish</string>
+    <string name="pay_no_contacts">Kontaktlar yo\'q — qo\'shish uchun 👥 bosing</string>
+    <string name="pay_insufficient_funds">Mablag\' yetarli emas (Balans: %1$s)</string>
+    <string name="pay_card_balance">Karta balansi: %1$s</string>
+    <string name="pay_add_comment">Izoh qo\'shish</string>
+    <string name="pay_comment_label">O\'tkazma izohi</string>
+    <string name="pay_send_amount">%1$s yuborish</string>
+    <string name="pay_select_recipient">Qabul qiluvchini tanlang</string>
+    <string name="pay_contacts_title">Qabul qiluvchilar kontaktlari</string>
+
+    <!-- TransactionsScreen -->
+    <string name="transactions_title">Tarix va xarajatlar</string>
+    <string name="transactions_search_placeholder">Qidiruv: qabul qiluvchi, toifa, oxirgi 4 raqam</string>
+    <string name="transactions_search_reset">Tozalash</string>
+    <string name="transactions_all_cards">Barcha kartalar</string>
+    <string name="transactions_monthly_header">Oylik xarajatlar (UTC+5)</string>
+    <string name="transactions_inflow">Kirim</string>
+    <string name="transactions_empty_query">«%1$s» so\'rovi bo\'yicha amallar topilmadi</string>
+    <string name="transactions_empty_filter">Tanlangan karta filtri bo\'yicha amallar yo\'q</string>
+
+    <!-- AssistantScreen -->
+    <string name="assistant_title">Tiyin yordamchisi</string>
+    <string name="assistant_source_label">Xabar manbai:</string>
+    <string name="assistant_presets_label">Tezkor ssenariylar (RU):</string>
+    <string name="assistant_input_label">Buyruq yoki xabar matni</string>
+    <string name="assistant_recognize">Tahlil qilish</string>
+    <string name="assistant_voice_btn">🎤 Ovoz</string>
+    <string name="assistant_stt_privacy_note">Oflayn ustuvorlikka ega tizim STT ishlatiladi; lokal Whisper/Sherpa-ONNX rejalashtirilgan</string>
+    <string name="assistant_voice_confirm_title">Ovozli tasdiqlash</string>
+    <string name="assistant_proactive_header">Proaktiv bildirishnomalar va hisoblar (%1$d)</string>
+    <string name="assistant_refresh">Yangilash</string>
+    <string name="assistant_recurring_header">Muntazam hisob eslatmalari (%1$d)</string>
+
+    <!-- SettingsPrivacyScreen -->
+    <string name="settings_title">Maxfiylik va Seyf</string>
+    <string name="settings_vault_title">Argon Shifrlangan Seyf</string>
+    <string name="settings_vault_desc">MB shifrlash (AES-256) + Android Keystore ECDSA P-256 kalitlari • Bulutli zaxiradan chiqarilgan.</string>
+    <string name="settings_app_lock_title">Ilovani qulflash (6 raqamli PIN)</string>
+    <string name="settings_app_lock_enabled">Holat: PIN lokal o\'rnatilgan (PBKDF2-HMAC-SHA256)</string>
+    <string name="settings_app_lock_disabled">Holat: PIN-kodsiz demo-rejim — kirishni himoyalash uchun 6 raqamli PIN o\'rnating</string>
+    <string name="settings_app_lock_set_btn">PIN o\'rnatish</string>
+    <string name="settings_app_lock_change_btn">PIN o\'zgartirish</string>
+    <string name="settings_app_lock_clear_btn">PIN o\'chirish</string>
+    <string name="settings_app_lock_now_btn">Qulflash</string>
+    <string name="settings_app_lock_dialog_set">6 raqamli PIN o\'rnatish</string>
+    <string name="settings_app_lock_dialog_change">6 raqamli PIN o\'zgartirish</string>
+    <string name="settings_app_lock_dialog_clear">PIN-kodni o\'chirish</string>
+    <string name="settings_app_lock_current_pin">Joriy 6 raqamli PIN</string>
+    <string name="settings_app_lock_new_pin">Yangi 6 raqamli PIN</string>
+    <string name="settings_app_lock_confirm_pin">Yangi PIN-kodni takrorlang</string>
+    <string name="settings_cards_header">Bank kartalari (%1$d)</string>
+    <string name="settings_add_card_btn">+ Karta</string>
+    <string name="settings_speaker_title">Egasi ovozi (Speaker Verification F8)</string>
+    <string name="settings_speaker_disclaimer">Begona buyruqlardan qulaylik filtri. To\'lovlarni tasdiqlashda biometriya va PIN o\'rnini HECH QACHON bosmaydi.</string>
+    <string name="settings_speaker_heuristic_badge">Demo uchun evristik lokal embedder; ONNX WeSpeaker CAM++ rejalashtirilgan</string>
+    <string name="settings_notif_title">Bank bildirishnomalari monitoringi</string>
+    <string name="settings_os_settings_btn">OT sozlamalari</string>
+    <string name="settings_demo_sms_btn">Demo-SMS chek</string>
+    <string name="settings_network_title">Tarmoq jurnali va lokal modellar</string>
+    <string name="settings_delete_models_btn">Modellarni o\'chirish</string>
+    <string name="settings_wipe_all_btn">Barcha ma\'lumotlarni o\'chirish</string>
+    <string name="settings_wipe_confirm_title">Barcha ma\'lumotlarni o\'chirasizmi?</string>
+    <string name="settings_wipe_confirm_btn">O\'chirish</string>
+    <string name="settings_rail_mode_title">O\'tkazmalar rejimi</string>
+    <string name="settings_rail_mode_demo">Demo-rejim (Mock)</string>
+    <string name="settings_rail_mode_smart">Haqiqiy o\'tkazma (Bank orqali)</string>
+    <string name="settings_rail_mode_demo_desc">O\'tkazmalar bank ilovalarini ochmasdan ichki demo-reyestrda darhol bajariladi.</string>
+    <string name="settings_rail_mode_smart_desc">Rekvizitlarni nusxalash, O\'zbekiston bank ilovasini ochish va bildirishnoma orqali avtomatik tasdiqlash.</string>
+
+    <!-- Smart Bank Handoff & Bank Picker -->
+    <string name="bank_picker_title">O\'tkazma uchun bankni tanlang</string>
+    <string name="bank_picker_subtitle">Rekvizitlar buferga nusxalandi · %1$s</string>
+    <string name="bank_picker_target_missing">%1$s ilovasi o\'rnatilmagan. O\'rnatilgan bankni tanlang yoki Google Play\'ni oching:</string>
+    <string name="bank_picker_none_installed">Qo\'llab-quvvatlanadigan bank ilovalaridan hech biri o\'rnatilmagan.</string>
+    <string name="bank_picker_open_app">Ochish</string>
+    <string name="bank_picker_google_play">%1$s ilovasini Google Play\'da ochish</string>
+
+    <!-- PinLockScreen -->
+    <string name="pin_unlock_title">Tiyin ga kirish</string>
+    <string name="pin_unlock_subtitle">6 raqamli lokal PIN kodni kiriting</string>
+    <string name="pin_setup_title">Hamyonni himoyalash</string>
+    <string name="pin_setup_subtitle">Lokal kirish uchun 6 raqamli PIN o\'rnating (0 tarmoq so\'rovi)</string>
+    <string name="pin_confirm_subtitle">Tasdiqlash uchun 6 raqamli PIN kodni takrorlang</string>
+    <string name="pin_mismatch_error">PIN kodlar mos kelmadi. Qayta urinib ko\'ring.</string>
+    <string name="pin_wrong_error">Noto\'g\'ri PIN-kod. Qayta urinib ko\'ring.</string>
+    <string name="pin_locked_out">Urinishlar juda ko\'p. %1$d soniya kuting.</string>
+    <string name="pin_skip_demo">O\'tkazib yuborish (Demo-rejim)</string>
+    <string name="pin_biometric_btn">Biometriya bilan kirish</string>
+    <string name="pin_biometric_prompt_title">Tiyin ni ochish</string>
+    <string name="pin_biometric_prompt_subtitle">Seyfga kirish uchun shaxsingizni tasdiqlang</string>
+    <string name="pin_reset_input">Tozalash</string>
+</resources>

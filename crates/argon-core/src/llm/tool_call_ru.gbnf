@@ -8,4 +8,4 @@ clarify-code ::= "MISSING_AMOUNT" | "MISSING_RECIPIENT" | "MULTIPLE_AMOUNTS" | "
 bill-cat ::= "UTILITIES" | "EDUCATION" | "TELECOM" | "RENT" | "OTHER"
 spend-cat ::= "TAXI" | "GROCERIES" | "UTILITIES" | "RENT" | "EDUCATION" | "ALL"
 day-num ::= [1-9] | [12][0-9] | "3"[01]
-safe-str ::= [^"\\\n\r]*
+safe-str ::= [^"\\\n\r<>]{0,50}

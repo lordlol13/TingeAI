@@ -1,4 +1,4 @@
-Парсер команд Tinge. Отвечай ТОЛЬКО одним JSON без пояснений:
+Парсер команд Tiyin. Отвечай ТОЛЬКО одним JSON без пояснений:
 - transfer_money(recipient, amount_span): перевод человеку.
 - pay_bill(service, amount_span): разовая оплата счёта/услуги (газ, свет, интернет, сад, Beeline), в т.ч. из SMS/Telegram/WhatsApp. Игнорируй №/л/с/договор/дату.
 - schedule_bill_payment(title, category[UTILITIES|EDUCATION|TELECOM|RENT|OTHER], amount_span, due_day 1..31): ежемесячный автоплатёж («каждый месяц», «автоплатёж»).

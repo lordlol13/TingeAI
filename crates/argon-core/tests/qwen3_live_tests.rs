@@ -85,6 +85,7 @@ fn test_qwen3_real_gguf_tool_calling_and_confirmation_safety() {
             LlmParams {
                 n_ctx: 1024,
                 n_threads: 6,
+                n_threads_batch: 0,
                 max_tokens: 64,
                 temperature: 0.0,
             },
@@ -246,6 +247,65 @@ fn test_qwen3_real_gguf_tool_calling_and_confirmation_safety() {
 
     // 7. Баланс не изменился ни от одного неподтверждённого предложения (остался 95 000 000 тийинов)
     assert_eq!(engine.get_total_balance_tiyin().unwrap(), 95_000_000);
+
+    // 8. Аналитика расходов (query_spend -> SpendSummary) по реальным транзакциям
+    let _ = engine
+        .ingest_notification(
+            "uz.dida.payme".to_string(),
+            format!("Оплата: 35 000 сум, карта *{}, Яндекс Такси", card.card_last4),
+            now_ts + 20,
+        )
+        .unwrap();
+    let spend_prop = engine
+        .propose_command_with_llm_ru(
+            card.id.clone(),
+            "Сколько я потратил на такси в этом месяце?".to_string(),
+            TxOrigin::Voice,
+            now_ts + 21,
+        )
+        .unwrap();
+    let CommandProposal::SpendSummary {
+        category,
+        total_amount_tiyin,
+        summary_ru,
+        ..
+    } = spend_prop
+    else {
+        panic!("Expected SpendSummary for taxi query, got {spend_prop:?}");
+    };
+    assert_eq!(category, "TAXI");
+    assert_eq!(total_amount_tiyin, 3_500_000);
+    assert!(summary_ru.contains("35 000"));
+
+    // 9. Голосовое подтверждение мелкого голосового перевода (<= лимита) и билингвальный алиас (otamga -> Папа)
+    let small_voice_prop = engine
+        .propose_command_ru(
+            card.id.clone(),
+            "Переведи otamga 25 000 сум".to_string(),
+            TxOrigin::Voice,
+            now_ts + 22,
+        )
+        .unwrap();
+    let CommandProposal::PaymentProposed {
+        pending_tx: small_voice_tx,
+        ..
+    } = small_voice_prop
+    else {
+        panic!("Expected PaymentProposed for bilingual otamga transfer");
+    };
+    assert!(!small_voice_tx.requires_biometric);
+    assert!(small_voice_tx.recipient_display.contains("Папа"));
+    let voice_receipt = engine
+        .confirm_and_execute_tx(
+            small_voice_tx.id.clone(),
+            AuthProof::VoiceConfirmed {
+                signed_payload_hash: small_voice_tx.payload_hash.clone(),
+            },
+            now_ts + 23,
+        )
+        .unwrap();
+    assert_eq!(voice_receipt.amount_tiyin, 2_500_000);
+
     let stats = engine.llm_stats().expect("llm_stats present");
     assert!(stats.prefix_tokens_cached > 100);
     assert!(stats.last_rss_bytes > 500_000_000);

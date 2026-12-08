@@ -10,6 +10,15 @@ use rusqlite::{params, Connection};
 
 pub const DEFAULT_ENROLLMENT_SAMPLES_REQUIRED: u32 = 5;
 pub const MIN_INTRA_SAMPLE_SIMILARITY: f32 = 0.45;
+pub const SPEAKER_DECISION_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub struct CachedSpeakerProfile {
+    pub model_id: String,
+    pub dim: usize,
+    pub centroid: Vec<f32>,
+    pub threshold: f32,
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct SpeakerEnrollmentBuffer {
@@ -17,7 +26,9 @@ pub struct SpeakerEnrollmentBuffer {
     pub dim: usize,
     pub samples: Vec<Vec<f32>>,
     pub last_decision: Option<SpeakerDecision>,
+    pub last_verified_at: Option<std::time::Instant>,
     pub enforce_owner_for_voice: bool,
+    pub cached_profile: Option<Option<CachedSpeakerProfile>>,
 }
 
 impl SpeakerEnrollmentBuffer {
@@ -27,7 +38,9 @@ impl SpeakerEnrollmentBuffer {
             dim: 0,
             samples: Vec::new(),
             last_decision: None,
+            last_verified_at: None,
             enforce_owner_for_voice: true,
+            cached_profile: None,
         }
     }
 
@@ -35,6 +48,10 @@ impl SpeakerEnrollmentBuffer {
         self.model_id = None;
         self.dim = 0;
         self.samples.clear();
+    }
+
+    pub fn invalidate_profile_cache(&mut self) {
+        self.cached_profile = None;
     }
 }
 
@@ -64,10 +81,33 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32, CoreError> {
             ),
         });
     }
-    let na = l2_normalize(a)?;
-    let nb = l2_normalize(b)?;
-    let dot: f32 = na.iter().zip(nb.iter()).map(|(x, y)| x * y).sum();
-    Ok(dot.clamp(-1.0, 1.0))
+    let mut dot = 0.0f64;
+    let mut norm_a_sq = 0.0f64;
+    let mut norm_b_sq = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xd = x as f64;
+        let yd = y as f64;
+        dot += xd * yd;
+        norm_a_sq += xd * xd;
+        norm_b_sq += yd * yd;
+    }
+    if !dot.is_finite()
+        || !norm_a_sq.is_finite()
+        || norm_a_sq <= 1e-12
+        || !norm_b_sq.is_finite()
+        || norm_b_sq <= 1e-12
+    {
+        return Err(CoreError::StorageError {
+            reason: "Нулевой или некорректный вектор эмбеддинга голоса".to_string(),
+        });
+    }
+    let denom = norm_a_sq.sqrt() * norm_b_sq.sqrt();
+    if !denom.is_finite() || denom <= 1e-12 {
+        return Err(CoreError::StorageError {
+            reason: "Нулевой или некорректный вектор эмбеддинга голоса".to_string(),
+        });
+    }
+    Ok(((dot / denom) as f32).clamp(-1.0, 1.0))
 }
 
 pub fn enroll_add_sample(
@@ -157,6 +197,13 @@ pub fn enroll_finish(
 
     buf.clear_enrollment();
     buf.last_decision = None;
+    buf.last_verified_at = None;
+    buf.cached_profile = Some(Some(CachedSpeakerProfile {
+        model_id: model_id.clone(),
+        dim,
+        centroid: centroid_norm,
+        threshold,
+    }));
 
     Ok(SpeakerProfileInfo {
         model_id,
@@ -173,29 +220,45 @@ pub fn verify_speaker(
     embedding: &[f32],
     model_id: &str,
 ) -> Result<SpeakerDecision, CoreError> {
-    let row_opt: Option<(String, i64, Vec<u8>, f64)> = conn
-        .query_row(
-            "SELECT model_id, dim, centroid, threshold FROM speaker_profile WHERE id = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .ok();
+    if buf.cached_profile.is_none() {
+        let row_opt: Option<(String, i64, Vec<u8>, f64)> = conn
+            .query_row(
+                "SELECT model_id, dim, centroid, threshold FROM speaker_profile WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok();
+        let loaded = match row_opt {
+            Some((stored_model_id, stored_dim, centroid_blob, threshold_f64)) => {
+                let centroid = decode_f32_le(&centroid_blob)?;
+                Some(CachedSpeakerProfile {
+                    model_id: stored_model_id,
+                    dim: stored_dim as usize,
+                    centroid,
+                    threshold: threshold_f64 as f32,
+                })
+            }
+            None => None,
+        };
+        buf.cached_profile = Some(loaded);
+    }
 
-    let Some((stored_model_id, stored_dim, centroid_blob, threshold_f64)) = row_opt else {
+    let Some(cached) = buf.cached_profile.as_ref().and_then(|o| o.as_ref()) else {
         let dec = SpeakerDecision::NoProfile;
         buf.last_decision = Some(dec.clone());
+        buf.last_verified_at = Some(std::time::Instant::now());
         return Ok(dec);
     };
 
-    if stored_model_id != model_id.trim() || stored_dim as usize != embedding.len() {
+    if cached.model_id != model_id.trim() || cached.dim != embedding.len() {
         let dec = SpeakerDecision::ModelMismatch;
         buf.last_decision = Some(dec.clone());
+        buf.last_verified_at = Some(std::time::Instant::now());
         return Ok(dec);
     }
 
-    let centroid = decode_f32_le(&centroid_blob)?;
-    let score = cosine_similarity(&centroid, embedding)?;
-    let threshold = threshold_f64 as f32;
+    let score = cosine_similarity(&cached.centroid, embedding)?;
+    let threshold = cached.threshold;
 
     let decision = if score >= threshold {
         SpeakerDecision::Owner { score }
@@ -203,6 +266,7 @@ pub fn verify_speaker(
         SpeakerDecision::NotOwner { score }
     };
     buf.last_decision = Some(decision.clone());
+    buf.last_verified_at = Some(std::time::Instant::now());
     Ok(decision)
 }
 
@@ -230,10 +294,17 @@ pub fn delete_speaker_profile(
     conn.execute("DELETE FROM speaker_profile WHERE id = 1", [])?;
     buf.clear_enrollment();
     buf.last_decision = Some(SpeakerDecision::NoProfile);
+    buf.last_verified_at = None;
+    buf.cached_profile = Some(None);
     Ok(())
 }
 
-/// Проверяет политику верификации голоса владельца (§3 Ф8) для голосовой команды или голосового «да».
+fn speaker_profile_exists(conn: &Connection) -> bool {
+    conn.query_row("SELECT 1 FROM speaker_profile WHERE id = 1", [], |_| Ok(()))
+        .is_ok()
+}
+
+/// Проверяет политику верификации голоса владельца (§3 Ф8) с учётом TTL последней проверки.
 pub fn enforce_speaker_policy_for_voice(
     conn: &Connection,
     buf: &SpeakerEnrollmentBuffer,
@@ -241,15 +312,30 @@ pub fn enforce_speaker_policy_for_voice(
     if !buf.enforce_owner_for_voice {
         return Ok(());
     }
-    let profile = get_speaker_profile_info(conn);
-    if profile.is_none() {
-        // Профиль не создан -> работает как в Ф7 (Q11)
-        return Ok(());
-    }
     match &buf.last_decision {
-        Some(SpeakerDecision::Owner { .. }) | Some(SpeakerDecision::NoProfile) => Ok(()),
-        Some(SpeakerDecision::NotOwner { .. }) | Some(SpeakerDecision::ModelMismatch) | None => {
-            Err(CoreError::SpeakerNotVerified)
+        Some(SpeakerDecision::Owner { .. }) => {
+            let within_ttl = buf
+                .last_verified_at
+                .is_some_and(|t| t.elapsed() <= SPEAKER_DECISION_TTL);
+            if within_ttl || !speaker_profile_exists(conn) {
+                Ok(())
+            } else {
+                Err(CoreError::SpeakerNotVerified)
+            }
+        }
+        Some(SpeakerDecision::NoProfile) | None => {
+            if !speaker_profile_exists(conn) {
+                Ok(())
+            } else {
+                Err(CoreError::SpeakerNotVerified)
+            }
+        }
+        Some(SpeakerDecision::NotOwner { .. }) | Some(SpeakerDecision::ModelMismatch) => {
+            if !speaker_profile_exists(conn) {
+                Ok(())
+            } else {
+                Err(CoreError::SpeakerNotVerified)
+            }
         }
     }
 }
@@ -273,4 +359,34 @@ fn decode_f32_le(bytes: &[u8]) -> Result<Vec<f32>, CoreError> {
         out.push(f32::from_le_bytes(chunk));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::EncryptedStorage;
+
+    #[test]
+    fn stale_no_profile_decision_does_not_bypass_enrolled_profile() {
+        let db =
+            EncryptedStorage::open(":memory:", b"0123456789abcdef0123456789abcdef").unwrap();
+        let mut buf = SpeakerEnrollmentBuffer::new();
+        let emb = vec![0.5f32; 8];
+
+        // Verify before enrollment records last_decision = Some(NoProfile)
+        let pre = verify_speaker(db.conn(), &mut buf, &emb, "spk_v1").unwrap();
+        assert_eq!(pre, SpeakerDecision::NoProfile);
+        assert!(enforce_speaker_policy_for_voice(db.conn(), &buf).is_ok());
+
+        // Enroll profile in DB
+        let mut enroll_buf = SpeakerEnrollmentBuffer::new();
+        for _ in 0..DEFAULT_ENROLLMENT_SAMPLES_REQUIRED {
+            enroll_add_sample(&mut enroll_buf, emb.clone(), "spk_v1").unwrap();
+        }
+        enroll_finish(db.conn(), &mut enroll_buf, 0.7, 1_730_000_000).unwrap();
+
+        // Stale NoProfile cached in buf MUST be rejected now that profile exists in DB
+        let err = enforce_speaker_policy_for_voice(db.conn(), &buf);
+        assert!(matches!(err, Err(CoreError::SpeakerNotVerified)));
+    }
 }

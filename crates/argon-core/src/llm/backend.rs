@@ -2,7 +2,7 @@
 //!
 //! Оптимизации под мобильные ограничения (RAM ~1.5–2 GB, латентность <1s):
 //! - `use_mmap = true`, `use_mlock = false` — веса Q4_K_M отображаются с диска по страницам без копирования в кучу.
-//! - Квантованный KV-кэш `Q8_0` (`n_ctx = 768` по умолчанию) для минимального расхода ОЗУ.
+//! - Квантованный K-кэш `Q8_0` и V-кэш `F16` (`n_ctx = 1024` по умолчанию) для минимального расхода ОЗУ.
 //! - Предварительная однократная оценка статичного system-промпта Qwen3 (`[0..prefix_len]`) при загрузке модели;
 //!   между запросами очищается только суффикс `prefix_len..` (`clear_kv_cache_seq`).
 //! - Явный non-thinking prefill Qwen3 (`<think>\n\n</think>\n` + `/no_think`) + GBNF-грамматика JSON.
@@ -19,7 +19,123 @@ pub struct NativeInferOutput {
     pub total_ms: u32,
     pub prompt_tokens: u32,
     pub generated_tokens: u32,
+    pub decode_tok_per_sec: f64,
+    pub kv_partial_clear_ok: bool,
     pub rss_bytes: u64,
+}
+
+/// Трекер телеметрии KV-кэша (включая fallback для гибридных/DeltaNet-моделей при `clear_kv_cache_seq`).
+#[derive(Debug, Clone)]
+pub struct KvCacheTelemetryTracker {
+    pub kv_fallback_count: u64,
+    pub kv_total_turns: u64,
+    pub last_partial_clear_ok: bool,
+    pub last_prompt_tokens: u32,
+    pub last_generated_tokens: u32,
+    pub last_decode_tok_per_sec: f64,
+}
+
+impl Default for KvCacheTelemetryTracker {
+    fn default() -> Self {
+        Self {
+            kv_fallback_count: 0,
+            kv_total_turns: 0,
+            last_partial_clear_ok: true,
+            last_prompt_tokens: 0,
+            last_generated_tokens: 0,
+            last_decode_tok_per_sec: 0.0,
+        }
+    }
+}
+
+impl KvCacheTelemetryTracker {
+    pub fn compute_decode_tok_per_sec(generated_tokens: u32, gen_ms: u32) -> f64 {
+        if generated_tokens == 0 {
+            return 0.0;
+        }
+        if gen_ms == 0 {
+            return (generated_tokens as f64) * 1000.0;
+        }
+        (generated_tokens as f64) * 1000.0 / (gen_ms as f64)
+    }
+
+    pub fn record_turn(
+        &mut self,
+        partial_clear_ok: bool,
+        prompt_tokens: u32,
+        generated_tokens: u32,
+        gen_ms: u32,
+    ) {
+        self.kv_total_turns = self.kv_total_turns.saturating_add(1);
+        if !partial_clear_ok {
+            self.kv_fallback_count = self.kv_fallback_count.saturating_add(1);
+        }
+        self.last_partial_clear_ok = partial_clear_ok;
+        self.last_prompt_tokens = prompt_tokens;
+        self.last_generated_tokens = generated_tokens;
+        self.last_decode_tok_per_sec =
+            Self::compute_decode_tok_per_sec(generated_tokens, gen_ms);
+    }
+
+    pub fn kv_fallback_rate(&self) -> f64 {
+        if self.kv_total_turns == 0 {
+            0.0
+        } else {
+            self.kv_fallback_count as f64 / self.kv_total_turns as f64
+        }
+    }
+
+    pub fn apply_to_stats(&self, stats: &mut LlmRuntimeStats) {
+        stats.last_prompt_tokens = self.last_prompt_tokens;
+        stats.last_generated_tokens = self.last_generated_tokens;
+        stats.last_decode_tok_per_sec = self.last_decode_tok_per_sec;
+        stats.last_kv_partial_clear_ok = self.last_partial_clear_ok;
+        stats.kv_fallback_count = self.kv_fallback_count;
+        stats.kv_total_turns = self.kv_total_turns;
+        stats.kv_fallback_rate = self.kv_fallback_rate();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_structured_log(
+        &self,
+        mode: &str,
+        model_id: &str,
+        prompt_ms: u32,
+        gen_ms: u32,
+        total_ms: u32,
+        rss_bytes: u64,
+    ) -> String {
+        format!(
+            "[llm_telemetry] mode={} model={} prompt_ms={} gen_ms={} total_ms={} prompt_tokens={} completion_tokens={} decode_tok_s={:.2} kv_partial_clear_ok={} kv_fallback_count={} kv_total_turns={} kv_fallback_rate={:.4} rss_bytes={}",
+            mode,
+            model_id,
+            prompt_ms,
+            gen_ms,
+            total_ms,
+            self.last_prompt_tokens,
+            self.last_generated_tokens,
+            self.last_decode_tok_per_sec,
+            self.last_partial_clear_ok,
+            self.kv_fallback_count,
+            self.kv_total_turns,
+            self.kv_fallback_rate(),
+            rss_bytes,
+        )
+    }
+}
+
+/// Удаляет случайные теги `<think>...</think>` или одиночные `<think>` / `</think>` в non-thinking режиме.
+pub fn strip_stray_think_tags(raw: &str) -> String {
+    let mut s = raw.to_string();
+    while let Some(start) = s.find("<think>") {
+        if let Some(rel_end) = s[start + 7..].find("</think>") {
+            let end = start + 7 + rel_end + 8;
+            s.replace_range(start..end, "");
+        } else {
+            s.replace_range(start..start + 7, "");
+        }
+    }
+    s.replace("</think>", "").trim().to_string()
 }
 
 /// Текущий резидентный объём памяти процесса (RSS в байтах) для телеметрии и профилирования.
@@ -103,6 +219,35 @@ pub fn current_rss_bytes() -> u64 {
     }
 }
 
+/// Разделяет бюджет потоков на decode (ограничен 1..=4 производительными ядрами, упирается в пропускную способность памяти)
+/// и prefill/batch (до 6 потоков, упирается в вычисления).
+pub fn compute_thread_split(requested_threads: u32, hw_threads: u32) -> (u32, u32) {
+    if requested_threads == 1 {
+        return (1, 1);
+    }
+    let base = if requested_threads == 0 {
+        4
+    } else {
+        requested_threads.clamp(1, 16)
+    };
+    let n_threads_decode = base.clamp(1, 4);
+    let n_threads_batch = base
+        .max(hw_threads.clamp(1, 6))
+        .clamp(n_threads_decode, 6);
+    (n_threads_decode, n_threads_batch)
+}
+
+/// Выбирает число потоков decode и prefill/batch с учётом явного `n_threads_batch` (> 0) из `LlmParams`.
+pub fn resolve_thread_split(params: &LlmParams, hw_threads: u32) -> (u32, u32) {
+    let (n_threads_decode, computed_batch) = compute_thread_split(params.n_threads, hw_threads);
+    let n_threads_batch = if params.n_threads_batch > 0 {
+        params.n_threads_batch.clamp(1, 16)
+    } else {
+        computed_batch
+    };
+    (n_threads_decode, n_threads_batch)
+}
+
 #[cfg(feature = "llm")]
 mod native_impl {
     use super::*;
@@ -122,7 +267,6 @@ mod native_impl {
     use std::time::Instant;
 
     const DEFAULT_N_CTX: u32 = 1024;
-    const DEFAULT_N_THREADS: u32 = 4;
     const DEFAULT_MAX_TOKENS: u32 = 64;
     const CHUNK_BATCH_SIZE: usize = 512;
     const TOOL_JSON_PREFILL: &str = "{\"tool\":\"";
@@ -170,7 +314,11 @@ mod native_impl {
         temperature_default: f32,
         prefix_tokens: Vec<LlamaToken>,
         prefix_cached: bool,
+        telemetry: KvCacheTelemetryTracker,
         last_stats: LlmRuntimeStats,
+        tool_grammar_sampler: LlamaSampler,
+        tool_chain_sampler: LlamaSampler,
+        batch: LlamaBatch<'static>,
     }
 
     impl LlamaCppRuntime {
@@ -192,11 +340,10 @@ mod native_impl {
             } else {
                 params.n_ctx.clamp(512, 4096)
             };
-            let n_threads = if params.n_threads == 0 {
-                DEFAULT_N_THREADS
-            } else {
-                params.n_threads.clamp(1, 16)
-            };
+            let hw_threads = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(4);
+            let (n_threads_decode, n_threads_batch) = resolve_thread_split(params, hw_threads);
             let max_tokens_default = if params.max_tokens == 0 {
                 DEFAULT_MAX_TOKENS
             } else {
@@ -220,11 +367,11 @@ mod native_impl {
                 .with_n_ctx(NonZeroU32::new(n_ctx))
                 .with_n_batch(CHUNK_BATCH_SIZE as u32)
                 .with_n_ubatch(CHUNK_BATCH_SIZE as u32)
-                .with_n_threads(n_threads as i32)
-                .with_n_threads_batch(n_threads as i32)
-                .with_type_k(KvCacheType::F16)
+                .with_n_threads(n_threads_decode as i32)
+                .with_n_threads_batch(n_threads_batch as i32)
+                .with_type_k(KvCacheType::Q8_0)
                 .with_type_v(KvCacheType::F16)
-                // 0 = LLAMA_FLASH_ATTN_TYPE_DISABLED: нативные SIMD dot-kernels CPU быстрее эмуляции FA для малых n_ctx.
+                // Flash Attention отключён: при F16 V-кэше на CPU скалярные/SIMD-ядра быстрее (~ -280 мс/вызов).
                 .with_flash_attention_policy(0)
                 .with_no_perf(true);
 
@@ -266,17 +413,43 @@ mod native_impl {
             decode_tokens_chunked(&mut inner.ctx, &mut batch, &prefix_tokens, 0, false)?;
 
             let rss_now = current_rss_bytes();
-            let stats = LlmRuntimeStats {
+            let telemetry = KvCacheTelemetryTracker::default();
+            let mut stats = LlmRuntimeStats {
                 model_id: model_id.clone(),
                 model_size_bytes,
                 n_ctx,
-                kv_cache_type: "F16".to_string(),
+                kv_cache_type: "K:Q8_0/V:F16".to_string(),
                 prefix_tokens_cached: prefix_tokens.len() as u32,
                 last_prompt_ms: 0,
                 last_gen_ms: 0,
                 last_total_ms: 0,
                 last_rss_bytes: rss_now,
+                last_prompt_tokens: 0,
+                last_generated_tokens: 0,
+                last_decode_tok_per_sec: 0.0,
+                last_kv_partial_clear_ok: true,
+                kv_fallback_count: 0,
+                kv_total_turns: 0,
+                kv_fallback_rate: 0.0,
             };
+            telemetry.apply_to_stats(&mut stats);
+
+            let tool_grammar_sampler = LlamaSampler::grammar(
+                static_model_ref,
+                gbnf_ru_tool_call_suffix_grammar(),
+                "root",
+            )
+            .map_err(|e| CoreError::ConfigError {
+                reason: format!("Ошибка компиляции GBNF-грамматики суффикса: {e}"),
+            })?;
+
+            let tool_chain_sampler = LlamaSampler::chain(
+                [
+                    tool_grammar_sampler.clone(),
+                    LlamaSampler::greedy(),
+                ],
+                true,
+            );
 
             Ok(Self {
                 inner,
@@ -287,7 +460,11 @@ mod native_impl {
                 temperature_default: params.temperature,
                 prefix_tokens,
                 prefix_cached: true,
+                telemetry,
                 last_stats: stats,
+                tool_grammar_sampler,
+                tool_chain_sampler,
+                batch,
             })
         }
 
@@ -307,7 +484,7 @@ mod native_impl {
             &self.model_id
         }
 
-        fn ensure_prefix_cached(&mut self, batch: &mut LlamaBatch<'_>) -> Result<(), CoreError> {
+        fn ensure_prefix_cached(&mut self) -> Result<bool, CoreError> {
             let prefix_len = self.prefix_tokens.len() as u32;
             if self.prefix_cached {
                 let partial_ok = self
@@ -316,13 +493,13 @@ mod native_impl {
                     .clear_kv_cache_seq(Some(0), Some(prefix_len), None)
                     .unwrap_or(false);
                 if partial_ok {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             let _ = self.inner.ctx.clear_kv_cache_seq(None, None, None);
-            decode_tokens_chunked(&mut self.inner.ctx, batch, &self.prefix_tokens, 0, false)?;
+            decode_tokens_chunked(&mut self.inner.ctx, &mut self.batch, &self.prefix_tokens, 0, false)?;
             self.prefix_cached = true;
-            Ok(())
+            Ok(false)
         }
 
         /// Инференс Qwen3 tool-calling с повторным использованием KV-кэша `[0..prefix_len]`
@@ -333,8 +510,7 @@ mod native_impl {
             max_tokens_override: Option<u32>,
         ) -> Result<NativeInferOutput, CoreError> {
             let total_start = Instant::now();
-            let mut batch = LlamaBatch::new(CHUNK_BATCH_SIZE, 1);
-            self.ensure_prefix_cached(&mut batch)?;
+            let kv_partial_clear_ok = self.ensure_prefix_cached()?;
 
             let suffix = format!(
                 "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n{}",
@@ -359,7 +535,7 @@ mod native_impl {
             let prompt_start = Instant::now();
             let last_logits_idx = decode_tokens_chunked(
                 &mut self.inner.ctx,
-                &mut batch,
+                &mut self.batch,
                 &suffix_tokens,
                 prefix_len as i32,
                 true,
@@ -373,43 +549,83 @@ mod native_impl {
 
             let gen_start = Instant::now();
             let (raw_suffix, generated_tokens) = self.sample_loop(
-                &mut batch,
                 used_prompt as i32,
                 last_logits_idx,
                 Some(gbnf_ru_tool_call_suffix_grammar()),
                 max_tokens,
                 0.0,
             )?;
-            let raw_text = format!("{TOOL_JSON_PREFILL}{raw_suffix}");
+            let raw_text = strip_stray_think_tags(&format!("{TOOL_JSON_PREFILL}{raw_suffix}"));
             let gen_ms = gen_start.elapsed().as_millis() as u32;
             let total_ms = total_start.elapsed().as_millis() as u32;
             let rss_bytes = current_rss_bytes();
+            let prompt_tokens = suffix_tokens.len() as u32;
+
+            self.telemetry.record_turn(
+                kv_partial_clear_ok,
+                prompt_tokens,
+                generated_tokens,
+                gen_ms,
+            );
 
             self.last_stats = LlmRuntimeStats {
                 model_id: self.model_id.clone(),
                 model_size_bytes: self.model_size_bytes,
                 n_ctx: self.n_ctx,
-                kv_cache_type: "F16".to_string(),
+                kv_cache_type: "K:Q8_0/V:F16".to_string(),
                 prefix_tokens_cached: prefix_len as u32,
                 last_prompt_ms: prompt_ms,
                 last_gen_ms: gen_ms,
                 last_total_ms: total_ms,
                 last_rss_bytes: rss_bytes,
+                last_prompt_tokens: self.telemetry.last_prompt_tokens,
+                last_generated_tokens: self.telemetry.last_generated_tokens,
+                last_decode_tok_per_sec: self.telemetry.last_decode_tok_per_sec,
+                last_kv_partial_clear_ok: self.telemetry.last_partial_clear_ok,
+                kv_fallback_count: self.telemetry.kv_fallback_count,
+                kv_total_turns: self.telemetry.kv_total_turns,
+                kv_fallback_rate: self.telemetry.kv_fallback_rate(),
             };
+
+            eprintln!(
+                "{}",
+                self.telemetry.format_structured_log(
+                    "tool_call",
+                    &self.model_id,
+                    prompt_ms,
+                    gen_ms,
+                    total_ms,
+                    rss_bytes,
+                )
+            );
 
             Ok(NativeInferOutput {
                 raw_text,
                 prompt_ms,
                 gen_ms,
                 total_ms,
-                prompt_tokens: suffix_tokens.len() as u32,
+                prompt_tokens,
                 generated_tokens,
+                decode_tok_per_sec: self.telemetry.last_decode_tok_per_sec,
+                kv_partial_clear_ok,
                 rss_bytes,
             })
         }
 
+        fn rewarm_prefix_kv(&mut self) {
+            let _ = self.inner.ctx.clear_kv_cache_seq(None, None, None);
+            self.prefix_cached = decode_tokens_chunked(
+                &mut self.inner.ctx,
+                &mut self.batch,
+                &self.prefix_tokens,
+                0,
+                false,
+            )
+            .is_ok();
+        }
+
         /// Универсальный одиночный инференс (для `rephrase_chat_item_ru` или кастомной грамматики).
-        /// После вызова сбрасывает флаг кэша системного префикса, чтобы следующий tool-call перестроил KV.
+        /// После вызова немедленно восстанавливает KV-кэш системного префикса, чтобы следующий tool-call не терял prefill.
         pub fn infer_standalone(
             &mut self,
             prompt_text: &str,
@@ -431,15 +647,26 @@ mod native_impl {
                 .tokenize(chat_prompt.as_bytes(), false, true);
 
             if prompt_tokens.len() + 8 >= self.n_ctx as usize {
+                self.rewarm_prefix_kv();
                 return Err(CoreError::CommandNotUnderstood {
                     reason: "Промпт превышает допустимый размер контекста модели".to_string(),
                 });
             }
 
-            let mut batch = LlamaBatch::new(CHUNK_BATCH_SIZE, 1);
             let prompt_start = Instant::now();
-            let last_logits_idx =
-                decode_tokens_chunked(&mut self.inner.ctx, &mut batch, &prompt_tokens, 0, true)?;
+            let last_logits_idx = match decode_tokens_chunked(
+                &mut self.inner.ctx,
+                &mut self.batch,
+                &prompt_tokens,
+                0,
+                true,
+            ) {
+                Ok(idx) => idx,
+                Err(e) => {
+                    self.rewarm_prefix_kv();
+                    return Err(e);
+                }
+            };
             let prompt_ms = prompt_start.elapsed().as_millis() as u32;
 
             let max_tokens = max_tokens_override
@@ -448,37 +675,59 @@ mod native_impl {
                 .max(8);
 
             let gen_start = Instant::now();
-            let (raw_text, generated_tokens) = self.sample_loop(
-                &mut batch,
+            let sample_res = self.sample_loop(
                 prompt_tokens.len() as i32,
                 last_logits_idx,
                 grammar_opt.filter(|g| !g.trim().is_empty()),
                 max_tokens,
                 self.temperature_default,
-            )?;
+            );
             let gen_ms = gen_start.elapsed().as_millis() as u32;
             let total_ms = total_start.elapsed().as_millis() as u32;
             let rss_bytes = current_rss_bytes();
+
+            self.rewarm_prefix_kv();
+
+            let (raw_text, generated_tokens) = sample_res?;
+            let raw_text = strip_stray_think_tags(&raw_text);
+            let prompt_tok_count = prompt_tokens.len() as u32;
+
+            self.telemetry
+                .record_turn(false, prompt_tok_count, generated_tokens, gen_ms);
 
             self.last_stats.last_prompt_ms = prompt_ms;
             self.last_stats.last_gen_ms = gen_ms;
             self.last_stats.last_total_ms = total_ms;
             self.last_stats.last_rss_bytes = rss_bytes;
+            self.telemetry.apply_to_stats(&mut self.last_stats);
+
+            eprintln!(
+                "{}",
+                self.telemetry.format_structured_log(
+                    "standalone",
+                    &self.model_id,
+                    prompt_ms,
+                    gen_ms,
+                    total_ms,
+                    rss_bytes,
+                )
+            );
 
             Ok(NativeInferOutput {
                 raw_text,
                 prompt_ms,
                 gen_ms,
                 total_ms,
-                prompt_tokens: prompt_tokens.len() as u32,
+                prompt_tokens: prompt_tok_count,
                 generated_tokens,
+                decode_tok_per_sec: self.telemetry.last_decode_tok_per_sec,
+                kv_partial_clear_ok: false,
                 rss_bytes,
             })
         }
 
         fn sample_loop(
             &mut self,
-            batch: &mut LlamaBatch<'_>,
             start_pos: i32,
             first_logits_idx: i32,
             grammar_opt: Option<&str>,
@@ -487,27 +736,51 @@ mod native_impl {
         ) -> Result<(String, u32), CoreError> {
             let model: &LlamaModel = self.inner._model.as_ref();
             let ctx: &mut LlamaContext<'static> = &mut self.inner.ctx;
+            let batch: &mut LlamaBatch<'static> = &mut self.batch;
             let vocab = model.vocab();
             let n_ctx_i32 = self.n_ctx as i32;
 
-            let mut samplers = Vec::new();
-            // Предварительный top_k(64) до GBNF сокращает перебор словаря с ~152k до 64 токенов на шаг.
-            samplers.push(LlamaSampler::top_k(64));
-            if let Some(grammar) = grammar_opt {
-                let g_sampler = LlamaSampler::grammar(model, grammar, "root").map_err(|e| {
-                    CoreError::ConfigError {
-                        reason: format!("Невалидная GBNF-грамматика: {e}"),
+            let mut sampler = if let Some(grammar) = grammar_opt {
+                if grammar == gbnf_ru_tool_call_suffix_grammar() && temperature <= 0.01 {
+                    // Быстрый путь: клонируем прекомпилированную цепочку сэмплеров (GBNF + greedy).
+                    // `LlamaSampler::clone` вызывает `llama_grammar_clone_impl` без повторного парсинга GBNF-текста.
+                    self.tool_chain_sampler.clone()
+                } else {
+                    let g_sampler = if grammar == gbnf_ru_tool_call_suffix_grammar() {
+                        self.tool_grammar_sampler.clone()
+                    } else {
+                        LlamaSampler::grammar(model, grammar, "root").map_err(|e| {
+                            CoreError::ConfigError {
+                                reason: format!("Невалидная GBNF-грамматика: {e}"),
+                            }
+                        })?
+                    };
+                    if temperature <= 0.01 {
+                        LlamaSampler::chain([g_sampler, LlamaSampler::greedy()], true)
+                    } else {
+                        LlamaSampler::chain(
+                            [
+                                g_sampler,
+                                LlamaSampler::top_k(64),
+                                LlamaSampler::temp(temperature),
+                                LlamaSampler::dist(42),
+                            ],
+                            true,
+                        )
                     }
-                })?;
-                samplers.push(g_sampler);
-            }
-            if temperature <= 0.01 {
-                samplers.push(LlamaSampler::greedy());
+                }
+            } else if temperature <= 0.01 {
+                LlamaSampler::chain([LlamaSampler::greedy()], true)
             } else {
-                samplers.push(LlamaSampler::temp(temperature));
-                samplers.push(LlamaSampler::dist(42));
-            }
-            let mut sampler = LlamaSampler::chain(samplers, true);
+                LlamaSampler::chain(
+                    [
+                        LlamaSampler::top_k(64),
+                        LlamaSampler::temp(temperature),
+                        LlamaSampler::dist(42),
+                    ],
+                    true,
+                )
+            };
 
             let mut out_bytes: Vec<u8> = Vec::with_capacity(max_tokens as usize * 4);
             let mut pos = start_pos;
@@ -616,12 +889,19 @@ mod native_impl {
                 model_id: String::new(),
                 model_size_bytes: 0,
                 n_ctx: 0,
-                kv_cache_type: String::new(),
+                kv_cache_type: "K:Q8_0/V:F16".to_string(),
                 prefix_tokens_cached: 0,
                 last_prompt_ms: 0,
                 last_gen_ms: 0,
                 last_total_ms: 0,
                 last_rss_bytes: 0,
+                last_prompt_tokens: 0,
+                last_generated_tokens: 0,
+                last_decode_tok_per_sec: 0.0,
+                last_kv_partial_clear_ok: true,
+                kv_fallback_count: 0,
+                kv_total_turns: 0,
+                kv_fallback_rate: 0.0,
             }
         }
 
@@ -649,3 +929,29 @@ mod native_impl {
 }
 
 pub use native_impl::LlamaCppRuntime;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_thread_split_honors_explicit_batch_or_falls_back() {
+        let fallback = LlmParams {
+            n_ctx: 1024,
+            n_threads: 4,
+            n_threads_batch: 0,
+            max_tokens: 64,
+            temperature: 0.0,
+        };
+        assert_eq!(resolve_thread_split(&fallback, 8), (4, 6));
+
+        let explicit = LlmParams {
+            n_ctx: 1024,
+            n_threads: 2,
+            n_threads_batch: 5,
+            max_tokens: 64,
+            temperature: 0.0,
+        };
+        assert_eq!(resolve_thread_split(&explicit, 8), (2, 5));
+    }
+}

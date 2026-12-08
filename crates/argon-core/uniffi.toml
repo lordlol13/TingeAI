@@ -1,0 +1,5 @@
+[bindings.kotlin]
+package_name = "uniffi.argon_core"
+cdylib_name = "argon_core"
+android = true
+android_cleaner = true

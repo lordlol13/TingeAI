@@ -1,9 +1,9 @@
 # Отчёт фазы Ф2: Оценка и выбор локальной LLM (`F2.1`–`F2.6`)
 
 - **Дата:** 2026-11-10
-- **Бинарь оценки:** [`crates/argon-core/src/bin/llm_bench.rs`](file:///Users/wnrfx/Documents/tiyin/crates/argon-core/src/bin/llm_bench.rs)
-- **Оценочный датасет:** [`fixtures/llm_eval_ru.jsonl`](file:///Users/wnrfx/Documents/tiyin/fixtures/llm_eval_ru.jsonl) (80 русских фраз в 10 классах)
-- **Грамматика GBNF и схема v2:** [`crates/argon-core/src/llm/intent_v2.gbnf`](file:///Users/wnrfx/Documents/tiyin/crates/argon-core/src/llm/intent_v2.gbnf), [`crates/argon-core/src/llm/prompt_ru.txt`](file:///Users/wnrfx/Documents/tiyin/crates/argon-core/src/llm/prompt_ru.txt)
+- **Бинарь оценки:** [`crates/argon-core/src/bin/llm_bench.rs`](../../crates/argon-core/src/bin/llm_bench.rs)
+- **Оценочный датасет:** [`fixtures/llm_eval_ru.jsonl`](../../fixtures/llm_eval_ru.jsonl) (80 русских фраз в 10 классах)
+- **Грамматика GBNF и схема v2:** [`crates/argon-core/src/llm/intent_v2.gbnf`](../../crates/argon-core/src/llm/intent_v2.gbnf), [`crates/argon-core/src/llm/prompt_ru.txt`](../../crates/argon-core/src/llm/prompt_ru.txt)
 
 ---
 
@@ -34,7 +34,7 @@ cargo run --quiet --bin llm_bench
 Сырой вывод:
 ```text
 === Argon LLM Bench (Tier 0 + Intent v2 Schema Validator) ===
-Dataset: "/Users/wnrfx/Documents/tiyin/fixtures/llm_eval_ru.jsonl" (80 phrases)
+Dataset: "fixtures/llm_eval_ru.jsonl" (80 phrases)
 Class                     Total   Tier0 OK  SchemaV2 OK
 -------------------------------------------------------
 ambiguous_no_amount           5          5            5
@@ -69,4 +69,13 @@ transfer_slang_num           10         10           10
 | **Gemma-2-2B-IT** | `Q4_K_M` (`.gguf`) | ~1.60 ГБ `[ИЗ ДОКУМЕНТАЦИИ]` | Gemma Terms of Use | Хорошее качество, но тяжелее на ~550 МБ при близкой точности на плоской схеме v2 | Резервный вариант |
 | **SmolLM2-1.7B-Instruct** | `Q4_K_M` (`.gguf`) | ~1.05 ГБ `[ИЗ ДОКУМЕНТАЦИИ]` | Apache-2.0 | Слабее на русских падежах и узбекских реалиях (`сум`, `тийин`, `ЖКУ`) | Отклонён |
 
-**Решение (`F2.6`):** В [`config/models.json`](file:///Users/wnrfx/Documents/tiyin/config/models.json) зафиксирована модель **`Qwen2.5-1.5B-Instruct Q4_K_M`** (`Apache-2.0`), загружаемая лениво (`llm_load` / `llm_attach_foreign`) с выгрузкой по простою (`llm_unload`) и запретом вызова из `NotificationListenerService` (`I-06`).
+**Первоначальное решение (`F2.6`, 2026-11-10):** В [`config/models.json`](../../config/models.json) первоначально была зафиксирована модель **`Qwen2.5-1.5B-Instruct Q4_K_M`** (`Apache-2.0`), загружаемая лениво (`llm_load` / `llm_attach_foreign`) с выгрузкой по простою (`llm_unload`) и запретом вызова из `NotificationListenerService` (`I-06`).
+
+---
+
+## 4. Обновление решения: переход на `Qwen3-1.7B Q4_K_M`
+
+После проведения живых интеграционных замеров с `llama-cpp-2` и GBNF tool-calling каталог [`config/models.json`](../../config/models.json) (и синхронизированная копия `android/app/src/main/assets/config/models.json`) был обновлён с `Qwen2.5-1.5B-Instruct Q4_K_M` на **`Qwen3-1.7B Q4_K_M`** (`qwen3-1.7b-q4_k_m`, лицензия `Apache-2.0`, `1 282 439 264` байт, SHA-256 `d2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5`, не-thinking prefill).
+
+- Сохранены все ограничения фазы `F2`: лицензия `Apache-2.0`, ленивая загрузка с выгрузкой на `onStop()`/`onTrimMemory()`, запрет вызова из `NotificationListenerService` (`I-06`) и строгая валидация сумм на стороне Rust (`I-02`).
+- Подробные замеры и архитектура интеграции см. в [`docs/QWEN3_INTEGRATION_REPORT.md`](../QWEN3_INTEGRATION_REPORT.md).

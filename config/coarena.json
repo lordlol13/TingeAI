@@ -1,0 +1,8 @@
+{
+  "provider": "coarena",
+  "openai_base_url": "https://coarena.ai/api/v1",
+  "anthropic_base_url": "https://coarena.ai/api",
+  "api_key": "",
+  "model": "gemini-3-8-flash",
+  "feedback_endpoint": "https://coarena.ai/api/v1/feedback"
+}

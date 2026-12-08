@@ -16,6 +16,12 @@ pub fn create_savings_goal(
     auto_suggest_excess: bool,
     now_ts: i64,
 ) -> Result<SavingsGoal, CoreError> {
+    let trimmed_title = title.trim();
+    if trimmed_title.is_empty() {
+        return Err(CoreError::ConfigError {
+            reason: "Название цели накопления не может быть пустым".to_string(),
+        });
+    }
     if target_amount_tiyin <= 0 {
         return Err(CoreError::InvalidAmount);
     }
@@ -27,7 +33,7 @@ pub fn create_savings_goal(
         ) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
         params![
             id,
-            title.trim(),
+            trimmed_title,
             target_amount_tiyin,
             i32::from(auto_suggest_excess),
             now_ts
@@ -36,7 +42,7 @@ pub fn create_savings_goal(
 
     Ok(SavingsGoal {
         id,
-        title: title.trim().to_string(),
+        title: trimmed_title.to_string(),
         target_amount_tiyin,
         current_amount_tiyin: 0,
         auto_suggest_excess,
@@ -79,17 +85,19 @@ pub fn propose_savings_deposit(
 
     let goals = list_savings_goals(conn)?;
     let query_lower = goal_query_or_id.trim().to_lowercase().replace('ё', "е");
-    let matched_goal = goals
-        .iter()
-        .find(|g| {
+    let matched_goal = if query_lower.is_empty() {
+        None
+    } else {
+        goals.iter().find(|g| {
+            let title_norm = g.title.to_lowercase().replace('ё', "е");
             g.id == goal_query_or_id
-                || g.title.to_lowercase().replace('ё', "е").contains(&query_lower)
-                || query_lower.contains(&g.title.to_lowercase().replace('ё', "е"))
+                || title_norm.contains(&query_lower)
+                || query_lower.contains(&title_norm)
         })
-        .or_else(|| goals.first())
-        .ok_or_else(|| CoreError::SavingsGoalNotFound {
-            goal_id: goal_query_or_id.to_string(),
-        })?;
+    }
+    .ok_or_else(|| CoreError::SavingsGoalNotFound {
+        goal_id: goal_query_or_id.to_string(),
+    })?;
 
     create_pending_tx_direct(
         conn,
@@ -138,9 +146,11 @@ pub fn evaluate_excess_balance_suggestion(
 
     let excess_amount_tiyin = balance_tiyin - limits.excess_balance_min_buffer_tiyin;
     let remaining_to_target = (goal.target_amount_tiyin - goal.current_amount_tiyin).max(0);
-    let suggested_transfer_tiyin = ((excess_amount_tiyin * limits.excess_balance_suggest_percent)
-        / 100)
-        .min(remaining_to_target);
+    let suggested_i128 =
+        (i128::from(excess_amount_tiyin) * i128::from(limits.excess_balance_suggest_percent)) / 100;
+    let suggested_transfer_tiyin = suggested_i128
+        .clamp(0, i128::from(i64::MAX))
+        .min(i128::from(remaining_to_target)) as i64;
 
     if suggested_transfer_tiyin <= 0 {
         return Ok(None);

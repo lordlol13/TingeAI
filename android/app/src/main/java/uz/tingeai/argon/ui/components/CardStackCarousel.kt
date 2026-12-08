@@ -1,5 +1,6 @@
 package uz.tingeai.argon.ui.components
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
@@ -7,9 +8,13 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,13 +26,17 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,12 +47,26 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import uniffi.argon_core.Card
 import uz.tingeai.argon.ui.theme.CardThemeKind
 
@@ -56,6 +79,18 @@ import uz.tingeai.argon.ui.theme.CardThemeKind
  * - depth 1 (средняя):  338×215dp, y = 14dp (с матовой тонировкой)
  * - depth 2 (задняя):   324×212dp, y = 0dp  (с матовой тонировкой)
  */
+internal fun computeSafeActiveIndex(activeIndex: Int, cardCount: Int): Int {
+    if (cardCount <= 0) return 0
+    return activeIndex.coerceIn(0, cardCount - 1)
+}
+
+internal fun computeCardRelativeDepth(index: Int, activeIndex: Int, cardCount: Int): Int {
+    if (cardCount <= 0) return 0
+    val safeActive = computeSafeActiveIndex(activeIndex, cardCount)
+    val diff = index - safeActive
+    return ((diff % cardCount) + cardCount) % cardCount
+}
+
 @Composable
 fun CardStackCarousel(
     cards: List<Card>,
@@ -65,98 +100,199 @@ fun CardStackCarousel(
 ) {
     if (cards.isEmpty()) return
 
-    var dragDeltaX by remember { mutableFloatStateOf(0f) }
+    val safeActiveIndex = computeSafeActiveIndex(activeIndex, cards.size)
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val currentOnSelectIndex by rememberUpdatedState(onSelectIndex)
+    val dragOffsetX = remember { Animatable(0f) }
+    var animJob by remember { mutableStateOf<Job?>(null) }
 
-    Box(
+    val commitDistancePx = remember(density) { with(density) { 52.dp.toPx() } }
+    val velocityThresholdPxPerSec = remember(density) {
+        with(density) { GesturePhysics.VELOCITY_FLICK_DP_PER_SEC.dp.toPx() }
+    }
+    val fullProgressSpanPx = remember(density) { with(density) { 140.dp.toPx() } }
+
+    BoxWithConstraints(
         modifier = modifier
-            .width(348.dp)
+            .fillMaxWidth()
+            .widthIn(max = 348.dp)
             .height(263.dp)
-            .pointerInput(cards.size, activeIndex) {
-                detectHorizontalDragGestures(
-                    onDragEnd = {
-                        if (dragDeltaX < -55f) {
-                            onSelectIndex((activeIndex + 1) % cards.size)
-                        } else if (dragDeltaX > 55f) {
-                            onSelectIndex((activeIndex - 1 + cards.size) % cards.size)
-                        }
-                        dragDeltaX = 0f
-                    },
-                    onDragCancel = { dragDeltaX = 0f },
-                    onHorizontalDrag = { _, dragAmount ->
-                        dragDeltaX += dragAmount
+            .pointerInput(cards.size, safeActiveIndex) {
+                val cardWidthPx = size.width.toFloat().coerceAtLeast(300f)
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val tracker = VelocityTracker()
+                    tracker.addPosition(down.uptimeMillis, down.position)
+                    var rawTotalDx = 0f
+
+                    val pastSlop = awaitHorizontalTouchSlopOrCancellation(down.id) { change, over ->
+                        change.consume()
+                        rawTotalDx += over
+                        tracker.addPosition(change.uptimeMillis, change.position)
                     }
-                )
+
+                    if (pastSlop != null) {
+                        animJob?.cancel()
+                        val completed = drag(pastSlop.id) { change ->
+                            val dx = change.positionChange().x
+                            if (dx != 0f) {
+                                change.consume()
+                                rawTotalDx += dx
+                                tracker.addPosition(change.uptimeMillis, change.position)
+                                val softLimit = cardWidthPx * 0.55f
+                                val rendered = if (abs(rawTotalDx) <= softLimit) {
+                                    rawTotalDx
+                                } else {
+                                    val sign = if (rawTotalDx >= 0f) 1f else -1f
+                                    sign * softLimit + GesturePhysics.rubberBand(
+                                        rawTotalDx - sign * softLimit,
+                                        cardWidthPx,
+                                        0.45f
+                                    )
+                                }
+                                animJob?.cancel()
+                                animJob = scope.launch { dragOffsetX.snapTo(rendered) }
+                            }
+                        }
+
+                        val velX = tracker.calculateVelocity().x
+                        val shouldCommit = completed && GesturePhysics.shouldCommitSwipe(
+                            distance = rawTotalDx,
+                            distanceThreshold = commitDistancePx,
+                            velocityPxPerSec = velX,
+                            velocityThresholdPxPerSec = velocityThresholdPxPerSec
+                        )
+
+                        animJob?.cancel()
+                        animJob = scope.launch {
+                            if (shouldCommit && cards.size > 1) {
+                                val goNext = if (abs(velX) > velocityThresholdPxPerSec) {
+                                    velX < 0f
+                                } else {
+                                    rawTotalDx < 0f
+                                }
+                                val targetIdx = if (goNext) {
+                                    (safeActiveIndex + 1) % cards.size
+                                } else {
+                                    (safeActiveIndex - 1 + cards.size) % cards.size
+                                }
+                                dragOffsetX.snapTo(0f)
+                                currentOnSelectIndex(targetIdx)
+                            } else {
+                                dragOffsetX.animateTo(
+                                    targetValue = 0f,
+                                    initialVelocity = velX,
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                                        stiffness = Spring.StiffnessMediumLow
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
             },
         contentAlignment = Alignment.TopCenter
     ) {
+        val baseWidth = maxWidth.coerceAtMost(348.dp)
+        val depth1Width = (baseWidth - 10.dp).coerceAtLeast(220.dp)
+        val depth2Width = (baseWidth - 24.dp).coerceAtLeast(206.dp)
+        val currentOffsetPx = dragOffsetX.value
+        val dragProgress = GesturePhysics.computeDragProgress(currentOffsetPx, fullProgressSpanPx)
+        val baseWidthPx = with(density) { baseWidth.toPx().coerceAtLeast(1f) }
+
         for (i in cards.indices) {
-            val relativeDepth = (i - activeIndex + cards.size) % cards.size
+            val relativeDepth = computeCardRelativeDepth(i, safeActiveIndex, cards.size)
             if (relativeDepth > 2) continue
 
             val card = cards[i]
-            val theme = CardThemeKind.fromIssuerName(card.issuerName)
+            key(card.id) {
+                val theme = CardThemeKind.fromIssuerName(card.issuerName)
 
-            val targetWidth by animateDpAsState(
-                targetValue = when (relativeDepth) {
-                    0 -> 348.dp
-                    1 -> 338.dp
-                    else -> 324.dp
-                },
-                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                label = "cardWidth"
-            )
+                val baseTargetWidth = when (relativeDepth) {
+                    0 -> baseWidth
+                    1 -> lerp(depth1Width, baseWidth, dragProgress)
+                    else -> lerp(depth2Width, depth1Width, dragProgress)
+                }
+                val targetWidth by animateDpAsState(
+                    targetValue = baseTargetWidth,
+                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                    label = "cardWidth"
+                )
 
-            val targetHeight by animateDpAsState(
-                targetValue = when (relativeDepth) {
+                val baseTargetHeight = when (relativeDepth) {
                     0 -> 225.dp
-                    1 -> 215.dp
-                    else -> 212.dp
-                },
-                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                label = "cardHeight"
-            )
+                    1 -> lerp(215.dp, 225.dp, dragProgress)
+                    else -> lerp(212.dp, 215.dp, dragProgress)
+                }
+                val targetHeight by animateDpAsState(
+                    targetValue = baseTargetHeight,
+                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                    label = "cardHeight"
+                )
 
-            val targetOffsetY by animateDpAsState(
-                targetValue = when (relativeDepth) {
+                val baseTargetOffsetY = when (relativeDepth) {
                     0 -> 38.dp
-                    1 -> 14.dp
-                    else -> 0.dp
-                },
-                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                label = "cardOffsetY"
-            )
+                    1 -> lerp(14.dp, 38.dp, dragProgress)
+                    else -> lerp(0.dp, 14.dp, dragProgress)
+                }
+                val targetOffsetY by animateDpAsState(
+                    targetValue = baseTargetOffsetY,
+                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                    label = "cardOffsetY"
+                )
 
-            Box(
-                modifier = Modifier
-                    .zIndex((10 - relativeDepth).toFloat())
-                    .offset(
-                        x = if (relativeDepth == 0) (dragDeltaX * 0.18f).dp else 0.dp,
-                        y = targetOffsetY
-                    )
-                    .width(targetWidth)
-                    .height(targetHeight)
-                    .shadow(
-                        elevation = if (relativeDepth == 0) 20.dp else 6.dp,
-                        shape = RoundedCornerShape(17.dp)
-                    )
-                    .clip(RoundedCornerShape(17.dp))
-                    .clickable { onSelectIndex(i) }
-            ) {
-                FigmaCardFaceContent(card = card, theme = theme)
+                val isTopCard = relativeDepth == 0
+                Box(
+                    modifier = Modifier
+                        .zIndex((10 - relativeDepth).toFloat())
+                        .offset {
+                            IntOffset(
+                                x = if (isTopCard) currentOffsetPx.roundToInt() else 0,
+                                y = targetOffsetY.roundToPx()
+                            )
+                        }
+                        .graphicsLayer {
+                            if (isTopCard) {
+                                rotationZ = (currentOffsetPx / baseWidthPx * 9f).coerceIn(-7f, 7f)
+                                val topScale = GesturePhysics.lerpFloat(1f, 0.97f, dragProgress * 0.4f)
+                                scaleX = topScale
+                                scaleY = topScale
+                            }
+                        }
+                        .width(targetWidth)
+                        .height(targetHeight)
+                        .shadow(
+                            elevation = if (relativeDepth == 0) 20.dp else 6.dp,
+                            shape = RoundedCornerShape(17.dp)
+                        )
+                        .clip(RoundedCornerShape(17.dp))
+                        .semantics {
+                            contentDescription = "${theme.title} •••• ${card.cardLast4}"
+                            role = Role.Button
+                        }
+                        .clickable { onSelectIndex(i) }
+                ) {
+                    FigmaCardFaceContent(card = card, theme = theme)
 
-                // В макете Figma задние карты (depth 1 и depth 2) выступают как приглушенные слои
-                if (relativeDepth == 1) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0xFF20211F).copy(alpha = 0.86f))
-                    )
-                } else if (relativeDepth == 2) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0xFFDDE3DE).copy(alpha = 0.90f))
-                    )
+                    // В макете Figma задние карты (depth 1 и depth 2) выступают как приглушенные слои,
+                    // плавно проявляющиеся при свайпе передней карты (connected animation)
+                    if (relativeDepth == 1) {
+                        val alpha1 = GesturePhysics.lerpFloat(0.86f, 0f, dragProgress)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xFF20211F).copy(alpha = alpha1))
+                        )
+                    } else if (relativeDepth == 2) {
+                        val alpha2 = GesturePhysics.lerpFloat(0.90f, 0.86f, dragProgress)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xFFDDE3DE).copy(alpha = alpha2))
+                        )
+                    }
                 }
             }
         }
@@ -165,12 +301,42 @@ fun CardStackCarousel(
 
 @Composable
 private fun FigmaCardFaceContent(card: Card, theme: CardThemeKind) {
-    when (theme) {
-        CardThemeKind.UZUM -> UzumCardFace()
-        CardThemeKind.KAPITAL -> KapitalCardFace()
-        CardThemeKind.MONIX -> MonixCardFace()
-        CardThemeKind.TBC -> TbcCardFace()
-        CardThemeKind.TEZ -> TezCardFace()
+    Box(modifier = Modifier.fillMaxSize()) {
+        when (theme) {
+            CardThemeKind.UZUM -> UzumCardFace()
+            CardThemeKind.KAPITAL -> KapitalCardFace()
+            CardThemeKind.MONIX -> MonixCardFace()
+            CardThemeKind.TBC -> TbcCardFace()
+            CardThemeKind.TEZ -> TezCardFace()
+        }
+
+        val isLightSurface = theme == CardThemeKind.MONIX || theme == CardThemeKind.TBC
+        val badgeAlignment = if (theme == CardThemeKind.MONIX) Alignment.TopEnd else Alignment.BottomStart
+        val badgePadding = if (theme == CardThemeKind.MONIX) {
+            Modifier.padding(top = 22.dp, end = 22.dp)
+        } else {
+            Modifier.padding(start = 24.dp, bottom = 18.dp)
+        }
+
+        Box(
+            modifier = Modifier
+                .align(badgeAlignment)
+                .then(badgePadding)
+                .clip(RoundedCornerShape(8.dp))
+                .background(
+                    if (isLightSurface) Color(0xFF0A2E2C).copy(alpha = 0.12f)
+                    else Color.Black.copy(alpha = 0.24f)
+                )
+                .padding(horizontal = 8.dp, vertical = 3.dp)
+        ) {
+            Text(
+                text = "•••• ${card.cardLast4}",
+                color = if (isLightSurface) Color(0xFF0A2E2C) else Color.White.copy(alpha = 0.92f),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.8.sp
+            )
+        }
     }
 }
 
@@ -217,27 +383,28 @@ private fun UzumCardFace() {
  */
 @Composable
 private fun KapitalCardFace() {
+    val wavePath = remember { Path() }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF20211F))
     ) {
-        // Шёлковые золотисто-зелёные волны
+        // Шёлковые золотисто-зелёные волны (переиспользование wavePath через .reset() исключает 7 аллокаций на кадр)
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
             for (k in 0..6) {
                 val offset = k * 14f
-                val path = Path().apply {
-                    moveTo(w * 0.28f - offset, -20f)
-                    cubicTo(
-                        w * 0.56f, h * 0.25f + offset,
-                        w * 0.35f, h * 0.72f - offset,
-                        w * 0.88f + offset * 0.5f, h + 20f
-                    )
-                }
+                wavePath.reset()
+                wavePath.moveTo(w * 0.28f - offset, -20f)
+                wavePath.cubicTo(
+                    w * 0.56f, h * 0.25f + offset,
+                    w * 0.35f, h * 0.72f - offset,
+                    w * 0.88f + offset * 0.5f, h + 20f
+                )
                 drawPath(
-                    path = path,
+                    path = wavePath,
                     color = Color(0xFFD7C878).copy(alpha = 0.22f - k * 0.02f),
                     style = Stroke(width = 3.2f)
                 )

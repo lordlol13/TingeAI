@@ -101,11 +101,15 @@ pub fn get_portfolio_summary(conn: &Connection) -> Result<PortfolioSummary, Core
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let total_principal_tiyin: i64 = positions.iter().map(|p| p.principal_tiyin).sum();
-    let estimated_annual_income_tiyin: i64 = positions
+    let total_principal_tiyin: i64 = positions
         .iter()
-        .map(|p| (p.principal_tiyin * p.annual_yield_bps_test) / 10_000)
-        .sum();
+        .fold(0i64, |acc, p| acc.saturating_add(p.principal_tiyin));
+    let estimated_annual_income_tiyin: i64 = positions.iter().fold(0i64, |acc, p| {
+        let income_i128 =
+            (i128::from(p.principal_tiyin) * i128::from(p.annual_yield_bps_test)) / 10_000;
+        let clamped = income_i128.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        acc.saturating_add(clamped)
+    });
 
     Ok(PortfolioSummary {
         total_principal_tiyin,

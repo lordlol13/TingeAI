@@ -1,10 +1,9 @@
-//! EXPERIMENTAL: Вне MVP (включается только через Cargo feature `experimental`).
-//! Содержит текстовые утилиты очистки обращения и разбора текстовой расшифровки ответа («подтверждаю» / «отмена»).
-//! Нативные аудио-движки (STT / VAD / TTS) в данный модуль НЕ подключены.
+//! Детерминированный разбор русских обращений (wake words) и голосовых фраз подтверждения/отмены (Ф7).
+//! Нативные аудио-движки (STT / VAD / TTS) работают на платформенном слое Android; здесь только чистый текст.
 
 use crate::types::VoiceConfirmationDecision;
 
-/// Удаляет обращение («Узум, ...», «Ассистент, ...») из начала расшифрованной русской голосовой команды.
+/// Удаляет обращение («Узум, ...», «Тинге, ...», «Тийин, ...», «Ассистент, ...») из начала расшифрованной русской голосовой команды.
 pub fn strip_wake_word_ru(raw_transcript: &str) -> &str {
     let trimmed = raw_transcript.trim();
     for prefix in [
@@ -12,6 +11,18 @@ pub fn strip_wake_word_ru(raw_transcript: &str) -> &str {
         "узум,",
         "Узум ",
         "узум ",
+        "Тинге,",
+        "тинге,",
+        "Тинге ",
+        "тинге ",
+        "Тийин,",
+        "тийин,",
+        "Тийин ",
+        "тийин ",
+        "Tiyin,",
+        "tiyin,",
+        "Tiyin ",
+        "tiyin ",
         "Ассистент,",
         "ассистент,",
         "Ассистент ",
@@ -69,4 +80,35 @@ pub fn evaluate_voice_confirmation_phrase_ru(raw_transcript: &str) -> VoiceConfi
     }
 
     VoiceConfirmationDecision::Unclear
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_uzum_tinge_assistant_wake_words_and_evaluates_confirm_phrases() {
+        assert_eq!(strip_wake_word_ru("Узум, скинь папе 50 000"), "скинь папе 50 000");
+        assert_eq!(strip_wake_word_ru("Тинге, переведи маме 20 000"), "переведи маме 20 000");
+        assert_eq!(strip_wake_word_ru("тинге оплати газ 10 000"), "оплати газ 10 000");
+        assert_eq!(strip_wake_word_ru("Ассистент, сколько потратил?"), "сколько потратил?");
+        assert_eq!(strip_wake_word_ru("просто команда"), "просто команда");
+
+        assert_eq!(
+            evaluate_voice_confirmation_phrase_ru("Да, подтверждаю!"),
+            VoiceConfirmationDecision::Confirmed
+        );
+        assert_eq!(
+            evaluate_voice_confirmation_phrase_ru("Нет, стоп"),
+            VoiceConfirmationDecision::Cancelled
+        );
+        assert_eq!(
+            evaluate_voice_confirmation_phrase_ru("Да, но нет"),
+            VoiceConfirmationDecision::Unclear
+        );
+        assert_eq!(
+            evaluate_voice_confirmation_phrase_ru("   "),
+            VoiceConfirmationDecision::Unclear
+        );
+    }
 }

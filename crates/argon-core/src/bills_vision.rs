@@ -2,12 +2,12 @@
 //! Содержит текстовый парсер параметров URL Soliq.uz и регулярных выражений по готовой строке текста.
 //! Нативный OCR-движок в данный модуль НЕ подключён.
 
-use crate::card::mask_pan_in_text;
+use crate::card::{mask_balance_in_text, mask_pan_in_text};
+use crate::chat_templates::format_tiyin_ru;
 use crate::config::{EngineLimitsConfig, NotificationRulesConfig};
 use crate::error::CoreError;
-use crate::parser::{
-    classify_merchant_ru, extract_all_uzs_amounts_as_tiyin, verify_amount_in_text,
-};
+use crate::llm::extract_monetary_candidates_ru;
+use crate::parser::{classify_merchant_ru, verify_amount_in_text};
 use crate::tx_pipeline::create_pending_tx_direct;
 use crate::types::{ScannedBillResult, SoliqQrReceipt, TxOrigin};
 use regex::Regex;
@@ -40,6 +40,9 @@ pub fn parse_soliq_qr_url(raw_qr: &str) -> Result<SoliqQrReceipt, CoreError> {
     let sum_uzs: f64 = clean_sum.parse().map_err(|_| CoreError::BillParseError {
         reason: format!("Некорректный формат суммы в QR: {raw_sum}"),
     })?;
+    if !sum_uzs.is_finite() || sum_uzs <= 0.0 || sum_uzs > 10_000_000_000_000.0 {
+        return Err(CoreError::InvalidAmount);
+    }
     let total_amount_tiyin = (sum_uzs * 100.0).round() as i64;
     if total_amount_tiyin <= 0 {
         return Err(CoreError::InvalidAmount);
@@ -85,7 +88,7 @@ pub fn scan_bill_from_qr_or_ocr_ru(
     raw_input: &str,
     now_ts: i64,
 ) -> Result<ScannedBillResult, CoreError> {
-    let masked_input = mask_pan_in_text(raw_input);
+    let masked_input = mask_balance_in_text(&mask_pan_in_text(raw_input));
 
     // 1. Проверяем, не является ли вход фискальным QR-кодом Soliq
     if raw_input.contains("soliq.uz") || (raw_input.contains("s=") && raw_input.contains('&')) {
@@ -123,9 +126,9 @@ pub fn scan_bill_from_qr_or_ocr_ru(
         )?;
 
         let chat_item_id = Uuid::new_v4().to_string();
-        let amount_uzs = qr.total_amount_tiyin / 100;
+        let amount_formatted = format_tiyin_ru(qr.total_amount_tiyin);
         let body_text =
-            format!("Распознан QR-чек «{merchant}» на {amount_uzs} сум — оплатить сейчас?");
+            format!("Распознан QR-чек «{merchant}» на {amount_formatted} — оплатить сейчас?");
         conn.execute(
             "INSERT INTO chat_items (
                 id, role, trigger_kind, trigger_ref_id, trigger_scope,
@@ -153,9 +156,9 @@ pub fn scan_bill_from_qr_or_ocr_ru(
     }
 
     // 2. Разбор русского текста квитанции / скриншота счёта (после PaddleOCR)
-    // Извлекаем сумму из уже замаскированного текста (masked_input), чтобы 16-значный PAN карты
-    // никогда не воспринимался как сумма платежа.
-    let amounts = extract_all_uzs_amounts_as_tiyin(&masked_input);
+    // Извлекаем сумму из уже замаскированного текста (masked_input), чтобы 16-значный PAN карты,
+    // даты, время, номера счетов/договоров и телефоны никогда не воспринимались как сумма платежа.
+    let amounts = extract_monetary_candidates_ru(&masked_input);
     let amount_tiyin =
         amounts
             .into_iter()
@@ -197,9 +200,9 @@ pub fn scan_bill_from_qr_or_ocr_ru(
     )?;
 
     let chat_item_id = Uuid::new_v4().to_string();
-    let amount_uzs = amount_tiyin / 100;
+    let amount_formatted = format_tiyin_ru(amount_tiyin);
     let body_text =
-        format!("Распознан счёт по фото «{merchant}» на {amount_uzs} сум — оплатить сейчас?");
+        format!("Распознан счёт по фото «{merchant}» на {amount_formatted} — оплатить сейчас?");
     conn.execute(
         "INSERT INTO chat_items (
             id, role, trigger_kind, trigger_ref_id, trigger_scope,
@@ -250,4 +253,45 @@ fn extract_ocr_merchant_ru(masked_text: &str) -> String {
     }
 
     "Коммунальный счёт".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfigs;
+    use crate::storage::EncryptedStorage;
+
+    #[test]
+    fn ocr_bill_ignores_account_contract_and_date_numbers() {
+        let cfg = AppConfigs::from_json_strs(
+            include_str!("../../../config/test_card_bins.json"),
+            include_str!("../../../config/test_notification_rules.json"),
+            include_str!("../../../config/test_engine_limits.json"),
+        )
+        .unwrap();
+        let db = EncryptedStorage::open(":memory:", &[0x31u8; 32]).unwrap();
+        let now_ts = 1_735_000_000i64;
+        let card = crate::card::add_user_card(
+            db.conn(),
+            &cfg.bins,
+            "8600 4900 0000 0000",
+            500_000_000,
+            true,
+            now_ts,
+        )
+        .unwrap();
+
+        let ocr_text = "Квитанция: Худудгаз. Договор №991020, л/с 445512, до 20.05.2026. Счёт за газ: 85 000 сум";
+        let res = scan_bill_from_qr_or_ocr_ru(
+            db.conn(),
+            &cfg.limits,
+            &cfg.notifications,
+            &card.id,
+            ocr_text,
+            now_ts + 5,
+        )
+        .unwrap();
+        assert_eq!(res.amount_tiyin, 8_500_000);
+        assert_eq!(res.category, "UTILITIES");
+    }
 }

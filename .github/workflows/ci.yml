@@ -1,0 +1,151 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-core:
+    name: Rust Core (Tests, Clippy, Bench, Server Smoke & Invariants)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo test (MVP, --no-default-features)
+        run: cargo test --workspace --no-default-features
+
+      - name: Cargo test (experimental, --no-default-features)
+        run: cargo test --workspace --no-default-features --features experimental
+
+      - name: Cargo clippy (MVP, -D warnings)
+        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+
+      - name: Cargo clippy (experimental, -D warnings)
+        run: cargo clippy --workspace --all-targets --no-default-features --features experimental -- -D warnings
+
+      - name: Run llm_bench (Tier 0 & schema validator)
+        run: cargo run --no-default-features --bin llm_bench
+
+      - name: Smoke-check desktop wallet server seeding & ECDSA init
+        run: cargo run --no-default-features --bin argon_wallet_server -- --check
+
+      - name: Static security invariants (I-01..I-12) & config sync
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for binding in \
+            bindings/kotlin/uniffi/argon_core/argon_core.kt \
+            android/app/src/main/java/uniffi/argon_core/argon_core.kt; do
+            if grep -E "Invest|SavingsGoal|scanBill" "$binding" >/dev/null 2>&1; then
+              echo "FAIL [F0.6]: Experimental symbols leaked into $binding" >&2
+              exit 1
+            fi
+          done
+
+          if grep -rn "RecurringAuto" crates/ >/dev/null 2>&1; then
+            echo "FAIL [I-01/F0.12]: RecurringAuto found in crates/" >&2
+            exit 1
+          fi
+
+          if grep -E "READ_SMS|READ_CONTACTS" android/app/src/main/AndroidManifest.xml >/dev/null 2>&1; then
+            echo "FAIL [F1.5]: Forbidden permissions READ_SMS/READ_CONTACTS found in AndroidManifest.xml" >&2
+            exit 1
+          fi
+
+          if grep -rn -E "llm_load|llmLoad" android/app/src/main/java/uz/tingeai/argon/notifications >/dev/null 2>&1; then
+            echo "FAIL [I-06]: llm_load/llmLoad referenced in NotificationListenerService package" >&2
+            exit 1
+          fi
+
+          for asset_cfg in android/app/src/main/assets/config/*.json; do
+            name="$(basename "$asset_cfg")"
+            root_cfg="config/$name"
+            if [ ! -f "$root_cfg" ]; then
+              echo "FAIL [Config Sync]: Missing $root_cfg matching $asset_cfg" >&2
+              exit 1
+            fi
+            if ! diff -u --strip-trailing-cr "$root_cfg" "$asset_cfg"; then
+              echo "FAIL [Config Sync]: Drift detected between $root_cfg and $asset_cfg" >&2
+              exit 1
+            fi
+          done
+
+          echo "All static invariants and config sync checks passed."
+
+  web-ui:
+    name: Desktop Web UI (JS Syntax & Zero-XSS DOM Sinks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Syntax-check Web UI scripts (A2UI, Gestures, App)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for js_file in ui/*.js; do
+            echo "Checking $js_file..."
+            node --check "$js_file"
+          done
+
+      - name: Verify zero innerHTML / outerHTML / insertAdjacentHTML sinks
+        shell: bash
+        run: |
+          set -euo pipefail
+          SINK_REGEX='(\.[[:space:]]*(innerHTML|outerHTML|insertAdjacentHTML)\b|\[[[:space:]]*["'"'"'](innerHTML|outerHTML|insertAdjacentHTML)["'"'"'][[:space:]]*\])'
+          if grep -rn -E "$SINK_REGEX" ui/*.js >/dev/null 2>&1; then
+            echo "FAIL [Web XSS]: Unsafe HTML sink found in ui/*.js:" >&2
+            grep -rn -E "$SINK_REGEX" ui/*.js >&2
+            exit 1
+          fi
+          echo "Web UI zero-XSS sink check passed."
+
+  android-unit-lint:
+    name: Android Unit Tests & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Run Android unit tests and lintDebug
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew :app:testDebugUnitTest :app:lintDebug
+          else
+            gradle :app:testDebugUnitTest :app:lintDebug
+          fi

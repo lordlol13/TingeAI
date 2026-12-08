@@ -98,10 +98,14 @@ pub fn delete_all_models(conn: &Connection) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Полностью очищает все пользовательские данные из всех таблиц SQLCipher, сохраняя `PRAGMA user_version` (I-10).
+/// Полностью очищает все пользовательские данные из всех таблиц SQLCipher в транзакции,
+/// сохраняя `schema_version` и зарегистрированные публичные ключи подтверждения
+/// (`confirmation_pubkey_der_hex`, `confirmation_bio_pubkey_der_hex`).
 pub fn wipe_all_data(conn: &Connection) -> Result<(), CoreError> {
-    conn.execute_batch(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
         "DELETE FROM chat_items;
+         DELETE FROM reconciled_notifications;
          DELETE FROM pending_transactions;
          DELETE FROM transactions;
          DELETE FROM ingest_events;
@@ -113,13 +117,32 @@ pub fn wipe_all_data(conn: &Connection) -> Result<(), CoreError> {
          DELETE FROM network_log;
          DELETE FROM models;
          DELETE FROM speaker_profile;
-         DELETE FROM app_meta WHERE key != 'schema_version';",
+         DELETE FROM app_meta WHERE key NOT IN ('schema_version', 'confirmation_pubkey_der_hex', 'confirmation_bio_pubkey_der_hex');",
     )?;
-    #[cfg(feature = "experimental")]
-    conn.execute_batch(
-        "DELETE FROM scanned_bills;
-         DELETE FROM investment_positions;
-         DELETE FROM savings_goals;",
-    )?;
+    // Очищаем экспериментальные таблицы независимо от флага сборки, если БД ранее открывалась с `--features experimental`.
+    for exp_table in ["scanned_bills", "investment_positions", "savings_goals"] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![exp_table],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if exists {
+            tx.execute(&format!("DELETE FROM {exp_table}"), [])?;
+        }
+    }
+    tx.commit()?;
+
+    // Перезаписываем освобождённые страницы и сжимаем файл БД вне транзакции (вместе с PRAGMA secure_delete = ON).
+    let is_file_backed = conn
+        .query_row("PRAGMA database_list;", [], |r| r.get::<_, String>(2))
+        .map(|path| !path.is_empty())
+        .unwrap_or(false);
+    if is_file_backed {
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    } else {
+        // Для `:memory:` БД выполняем VACUUM безопасно без ошибки при ограничениях среды.
+        let _ = conn.execute_batch("VACUUM;");
+    }
+
     Ok(())
 }
