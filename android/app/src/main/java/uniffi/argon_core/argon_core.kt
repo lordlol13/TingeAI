@@ -1225,7 +1225,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_argon_core_checksum_method_argoncore_add_user_card() and 0xFFFF) != 56209) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_argon_core_checksum_method_argoncore_analyze_message_with_llm_ru() and 0xFFFF) != 23746) {
+    if ((lib.uniffi_argon_core_checksum_method_argoncore_analyze_message_with_llm_ru() and 0xFFFF) != 10956) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_argon_core_checksum_method_argoncore_build_external_payment_handoff() and 0xFFFF) != 41948) {
@@ -1979,7 +1979,7 @@ public interface ArgonCoreInterface {
     
     /**
      * Анализ входящего/расшаренного сообщения (SMS, Telegram, WhatsApp — только как источник данных)
-     * через Qwen3-1.7B с маскированием номеров карт/балансов и обязательным ручным подтверждением (`TxOrigin::Notification`).
+     * через Qwen3-1.7B с маскированием номеров карт/балансов и обязательным ручным подтверждением (`TxOrigin::ChatSuggestion`).
      */
     fun `analyzeMessageWithLlmRu`(`sourceCardId`: kotlin.String, `channel`: kotlin.String, `senderLabel`: kotlin.String, `messageText`: kotlin.String, `nowTs`: kotlin.Long): CommandProposal
     
@@ -2355,7 +2355,7 @@ open class ArgonCore: Disposable, AutoCloseable, ArgonCoreInterface
     
     /**
      * Анализ входящего/расшаренного сообщения (SMS, Telegram, WhatsApp — только как источник данных)
-     * через Qwen3-1.7B с маскированием номеров карт/балансов и обязательным ручным подтверждением (`TxOrigin::Notification`).
+     * через Qwen3-1.7B с маскированием номеров карт/балансов и обязательным ручным подтверждением (`TxOrigin::ChatSuggestion`).
      */
     @Throws(CoreException::class)override fun `analyzeMessageWithLlmRu`(`sourceCardId`: kotlin.String, `channel`: kotlin.String, `senderLabel`: kotlin.String, `messageText`: kotlin.String, `nowTs`: kotlin.Long): CommandProposal {
             return FfiConverterTypeCommandProposal.lift(
