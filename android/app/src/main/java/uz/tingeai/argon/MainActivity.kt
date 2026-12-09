@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.annotation.VisibleForTesting
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -178,15 +179,25 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // Выгружаем веса локальной LLM и KV-кэш при уходе приложения в фон.
-        EngineHolder.unloadLlmIfLoaded()
+        onBackgroundStop()
+    }
+
+    @VisibleForTesting
+    internal fun onBackgroundStop() {
+        if (!isChangingConfigurations) {
+            // Выгружаем веса локальной LLM и нативные ONNX/Sherpa-сессии при уходе приложения в фон.
+            EngineHolder.releaseNativeMemory()
+            if (::viewModel.isInitialized) {
+                viewModel.lockAppIfPinSet()
+            }
+        }
     }
 
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
-            EngineHolder.unloadLlmIfLoaded()
+            EngineHolder.releaseNativeMemory()
         }
     }
 }

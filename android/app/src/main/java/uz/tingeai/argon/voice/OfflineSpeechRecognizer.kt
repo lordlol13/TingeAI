@@ -9,6 +9,7 @@ import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
+import uz.tingeai.argon.ManagedBackendSlot
 import uz.tingeai.argon.llm.LocalModelManager
 import java.io.File
 
@@ -71,17 +72,11 @@ object OfflineSpeechRecognizer {
         }
     }
 
-    @Volatile
-    private var sttBackend: SttBackend? = null
-
-    private val sttLock = Any()
+    private val sttSlot = ManagedBackendSlot<SttBackend> { it.release() }
 
     @VisibleForTesting
     internal fun setBackendForTest(backend: SttBackend?) {
-        synchronized(sttLock) {
-            sttBackend?.release()
-            sttBackend = backend
-        }
+        sttSlot.setForTest(backend)
     }
 
     internal fun detectArchitecture(modelId: String, modelDir: File): SttModelArchitecture? {
@@ -147,21 +142,17 @@ object OfflineSpeechRecognizer {
         )
     }
 
-    fun isReady(): Boolean = sttBackend != null
+    fun isReady(): Boolean = sttSlot.isReady()
+
+    private fun createSttBackend(context: Context): SttBackend? {
+        val resolved = LocalModelManager.resolveExtractedSttModelDir(context) ?: return null
+        val (entry, dir) = resolved
+        val arch = detectArchitecture(entry.id, dir) ?: return null
+        return SherpaOfflineSttBackend(entry.id, dir, arch)
+    }
 
     fun initialize(context: Context): Boolean {
-        synchronized(sttLock) {
-            if (sttBackend != null) return true
-            val resolved = LocalModelManager.resolveExtractedSttModelDir(context) ?: return false
-            val (entry, dir) = resolved
-            val arch = detectArchitecture(entry.id, dir) ?: return false
-            return try {
-                sttBackend = SherpaOfflineSttBackend(entry.id, dir, arch)
-                true
-            } catch (_: Throwable) {
-                false
-            }
-        }
+        return sttSlot.ensureInitialized { createSttBackend(context) }
     }
 
     fun transcribeInMemory(
@@ -172,40 +163,32 @@ object OfflineSpeechRecognizer {
         if (pcmFloatMono16k.isEmpty()) {
             return SttRecognitionResult.Empty
         }
-        if (context != null && sttBackend == null) {
-            initialize(context)
-        }
-        val backend = sttBackend
-            ?: return SttRecognitionResult.Unavailable(
-                "Локальная STT-модель (GigaAM/SenseVoice) не загружена; используйте системный офлайн-ввод"
-            )
         val t0 = System.nanoTime()
-        return try {
-            val text = backend.transcribe(pcmFloatMono16k, sampleRateHz).trim()
-            val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L)
-            if (text.isEmpty()) {
-                SttRecognitionResult.Empty
-            } else {
-                SttRecognitionResult.Success(
-                    text = text,
-                    modelId = backend.modelId,
-                    isNeuralOnnx = true,
-                    latencyMs = elapsedMs
-                )
+        return sttSlot.withBackend(
+            createIfAbsent = if (context != null) { { createSttBackend(context) } } else null
+        ) { backend ->
+            try {
+                val text = backend.transcribe(pcmFloatMono16k, sampleRateHz).trim()
+                val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L)
+                if (text.isEmpty()) {
+                    SttRecognitionResult.Empty
+                } else {
+                    SttRecognitionResult.Success(
+                        text = text,
+                        modelId = backend.modelId,
+                        isNeuralOnnx = true,
+                        latencyMs = elapsedMs
+                    )
+                }
+            } catch (t: Throwable) {
+                SttRecognitionResult.Unavailable(t.message ?: "Сбой локального STT-инференса")
             }
-        } catch (t: Throwable) {
-            SttRecognitionResult.Unavailable(t.message ?: "Сбой локального STT-инференса")
-        }
+        } ?: SttRecognitionResult.Unavailable(
+            "Локальная STT-модель (GigaAM/SenseVoice) не загружена; используйте системный офлайн-ввод"
+        )
     }
 
     fun release() {
-        synchronized(sttLock) {
-            try {
-                sttBackend?.release()
-            } catch (_: Exception) {
-            } finally {
-                sttBackend = null
-            }
-        }
+        sttSlot.release()
     }
 }

@@ -12,7 +12,111 @@ import uniffi.argon_core.ArgonCore
 import uniffi.argon_core.ArgonCoreInterface
 import uz.tingeai.argon.security.ConfirmationSigner
 import uz.tingeai.argon.security.DbKeyManager
+import uz.tingeai.argon.vision.BillOcrEngine
+import uz.tingeai.argon.voice.AudioCapture
+import uz.tingeai.argon.voice.OfflineSpeechRecognizer
+import uz.tingeai.argon.voice.SpeakerEmbedder
 import java.io.File
+
+internal class ManagedBackendSlot<T : Any>(
+    private val onRelease: (T) -> Unit
+) {
+    @PublishedApi
+    internal class Entry<T : Any>(val backend: T) {
+        var activeCalls: Int = 0
+        var releaseRequested: Boolean = false
+    }
+
+    @Volatile
+    private var current: Entry<T>? = null
+    private val lock = Any()
+
+    fun isReady(): Boolean = current != null
+
+    fun currentOrNull(): T? = current?.backend
+
+    fun setForTest(backend: T?) {
+        val toRelease = synchronized(lock) {
+            val prev = current
+            current = backend?.let { Entry(it) }
+            if (prev != null) {
+                prev.releaseRequested = true
+                if (prev.activeCalls == 0) prev.backend else null
+            } else {
+                null
+            }
+        }
+        toRelease?.let { runCatching { onRelease(it) } }
+    }
+
+    fun ensureInitialized(create: () -> T?): Boolean {
+        if (current != null) return true
+        synchronized(lock) {
+            if (current != null) return true
+            val created = try {
+                create()
+            } catch (_: Throwable) {
+                null
+            } ?: return false
+            current = Entry(created)
+            return true
+        }
+    }
+
+    @PublishedApi
+    internal fun acquire(createIfAbsent: (() -> T?)?): Entry<T>? {
+        synchronized(lock) {
+            if (current == null && createIfAbsent != null) {
+                val created = try {
+                    createIfAbsent()
+                } catch (_: Throwable) {
+                    null
+                }
+                if (created != null) {
+                    current = Entry(created)
+                }
+            }
+            val entry = current ?: return null
+            entry.activeCalls++
+            return entry
+        }
+    }
+
+    @PublishedApi
+    internal fun releaseLease(entry: Entry<T>) {
+        val toRelease = synchronized(lock) {
+            entry.activeCalls = (entry.activeCalls - 1).coerceAtLeast(0)
+            if (entry.releaseRequested && entry.activeCalls == 0) {
+                entry.backend
+            } else {
+                null
+            }
+        }
+        toRelease?.let { runCatching { onRelease(it) } }
+    }
+
+    inline fun <R> withBackend(
+        noinline createIfAbsent: (() -> T?)? = null,
+        block: (T) -> R
+    ): R? {
+        val entry = acquire(createIfAbsent) ?: return null
+        return try {
+            block(entry.backend)
+        } finally {
+            releaseLease(entry)
+        }
+    }
+
+    fun release() {
+        val toRelease = synchronized(lock) {
+            val prev = current ?: return
+            current = null
+            prev.releaseRequested = true
+            if (prev.activeCalls == 0) prev.backend else null
+        }
+        toRelease?.let { runCatching { onRelease(it) } }
+    }
+}
 
 internal class CoreBootstrapCoordinator<T : Any> {
     @Volatile
@@ -143,6 +247,18 @@ object EngineHolder {
         } catch (_: Exception) {
             // Безопасно игнорируем при выгрузке памяти
         }
+    }
+
+    /**
+     * Централизованное освобождение нативной памяти LLM, ONNX Runtime и Sherpa-ONNX
+     * (STT, Speaker Embedding, OCR, Silero VAD) при уходе в фон или нехватке памяти.
+     */
+    fun releaseNativeMemory() {
+        unloadLlmIfLoaded()
+        runCatching { OfflineSpeechRecognizer.release() }
+        runCatching { SpeakerEmbedder.closeNeuralExtractor() }
+        runCatching { BillOcrEngine.release() }
+        runCatching { AudioCapture.releaseCachedVad() }
     }
 
     private fun readAssetText(context: Context, assetPath: String): String {

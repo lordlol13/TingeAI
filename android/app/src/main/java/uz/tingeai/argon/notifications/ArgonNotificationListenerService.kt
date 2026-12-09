@@ -49,6 +49,73 @@ class ArgonNotificationListenerService : NotificationListenerService() {
             option = RegexOption.IGNORE_CASE
         )
 
+        private val UZS_DECIMAL_TAIL_REGEX = Regex("""^([0-9.,]+)[.,]([0-9]{1,2})$""")
+
+        private val BANK_AND_SMS_SOURCE_PACKAGES: Set<String> = (
+            VerifiedBankRegistry.allBanks.map { it.packageName.lowercase(Locale.US) } +
+                listOf(
+                    "uz.uzumbank.mobile",
+                    "uz.uzum.app",
+                    "uz.tbcbank.mobile",
+                    "com.google.android.apps.messaging",
+                    "com.samsung.android.messaging",
+                    "com.android.mms"
+                )
+            ).toSet()
+
+        private val MESSENGER_BANK_BOT_PACKAGES: Set<String> = setOf(
+            "org.telegram.messenger",
+            "org.telegram.plus",
+            "org.thunderdog.challegram"
+        )
+
+        private val FINANCIAL_TEXT_KEYWORDS: List<String> = (
+            OUTGOING_DEBIT_KEYWORDS +
+                INCOMING_OR_BILL_EXCLUSIONS +
+                listOf("счёт", "счет", "квитанц", "карта", "karta", "card")
+            ).distinct()
+
+        internal fun isAllowedSourcePackageCandidate(
+            sourcePackage: String,
+            title: String?,
+            bodyTexts: List<String>
+        ): Boolean {
+            val pkgLower = sourcePackage.trim().lowercase(Locale.US)
+            if (pkgLower.isEmpty()) return false
+            if (pkgLower in BANK_AND_SMS_SOURCE_PACKAGES) {
+                return true
+            }
+            if (pkgLower in MESSENGER_BANK_BOT_PACKAGES) {
+                if (VerifiedBankRegistry.findByNameOrPackage(title) != null) {
+                    return true
+                }
+                return bodyTexts.any { line ->
+                    val lower = line.lowercase(Locale.US)
+                    VerifiedBankRegistry.allBanks.any { bank ->
+                        bank.aliases.any { alias -> lower.contains(alias) }
+                    }
+                }
+            }
+            return false
+        }
+
+        internal fun hasCandidateFinancialText(bodyText: String): Boolean {
+            if (!UZS_AMOUNT_REGEX.containsMatchIn(bodyText)) return false
+            val lower = bodyText.lowercase(Locale.US)
+            return FINANCIAL_TEXT_KEYWORDS.any { lower.contains(it) }
+        }
+
+        internal fun isCandidateFinancialNotification(
+            sourcePackage: String?,
+            title: String?,
+            bodyTexts: List<String>
+        ): Boolean {
+            val pkg = sourcePackage?.trim()
+            if (pkg.isNullOrEmpty() || bodyTexts.isEmpty()) return false
+            if (!isAllowedSourcePackageCandidate(pkg, title, bodyTexts)) return false
+            return bodyTexts.any(::hasCandidateFinancialText)
+        }
+
         /**
          * Извлекает непустые тексты из уведомления с поддержкой BigTextStyle,
          * сгруппированных InboxStyle (`EXTRA_TEXT_LINES`), обычного `EXTRA_TEXT` и заголовка.
@@ -122,7 +189,7 @@ class ArgonNotificationListenerService : NotificationListenerService() {
             if (cleaned.isEmpty()) return null
 
             // Отбрасываем дробные тийины вида ".00" / ",00", но сохраняем разделители тысяч "500.000" / "500,000"
-            val decimalMatch = Regex("""^([0-9.,]+)[.,]([0-9]{1,2})$""").matchEntire(cleaned)
+            val decimalMatch = UZS_DECIMAL_TAIL_REGEX.matchEntire(cleaned)
             if (decimalMatch != null) {
                 cleaned = decimalMatch.groupValues[1]
             }
@@ -234,14 +301,19 @@ class ArgonNotificationListenerService : NotificationListenerService() {
             textLines = textLines
         )
         if (bodyTexts.isEmpty()) return false
+        val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+        // Предварительная фильтрация пакета и финансового содержимого ДО открытия SQLCipher (EngineHolder.getCoreOnly).
+        if (!isCandidateFinancialNotification(pkg, cleanTitle, bodyTexts)) {
+            return false
+        }
 
         return try {
             // F3.3 / F3.7 / I-06: передаём заголовок (title) отдельно для фильтрации SMS-отправителей,
             // и никогда не вызываем загрузку языковой модели из фонового сервиса уведомлений.
             val core = coreProvider()
-            val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() }
             var anyAccepted = false
             for (bodyText in bodyTexts) {
+                if (!hasCandidateFinancialText(bodyText)) continue
                 val outgoingDebit = extractOutgoingDebit(
                     sourcePackage = pkg,
                     title = cleanTitle,

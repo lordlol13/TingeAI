@@ -20,6 +20,7 @@ import com.google.zxing.common.HybridBinarizer
 import kotlinx.coroutines.suspendCancellableCoroutine
 import uniffi.argon_core.ArgonCoreInterface
 import uniffi.argon_core.CommandProposal
+import uz.tingeai.argon.ManagedBackendSlot
 import uz.tingeai.argon.llm.LocalModelManager
 import java.io.File
 import java.math.BigDecimal
@@ -170,44 +171,27 @@ object BillOcrEngine {
         }
     }
 
-    @Volatile
-    private var ocrBackend: OcrRuntimeBackend? = null
-
-    private val ocrLock = Any()
+    private val ocrSlot = ManagedBackendSlot<OcrRuntimeBackend> { it.release() }
 
     @VisibleForTesting
     internal fun setBackendForTest(backend: OcrRuntimeBackend?) {
-        synchronized(ocrLock) {
-            ocrBackend?.release()
-            ocrBackend = backend
-        }
+        ocrSlot.setForTest(backend)
     }
 
-    fun isOcrNeuralReady(): Boolean = ocrBackend != null
+    fun isOcrNeuralReady(): Boolean = ocrSlot.isReady()
+
+    private fun createOcrBackend(context: Context): OcrRuntimeBackend? {
+        val detFile = LocalModelManager.resolveLocalArtifactFile(context, MODEL_DET_ID) ?: return null
+        val recFile = LocalModelManager.resolveLocalArtifactFile(context, MODEL_REC_ID) ?: return null
+        return OnnxRuntimeOcrBackend(detFile.absolutePath, recFile.absolutePath)
+    }
 
     fun initialize(context: Context): Boolean {
-        synchronized(ocrLock) {
-            if (ocrBackend != null) return true
-            val detFile = LocalModelManager.resolveLocalArtifactFile(context, MODEL_DET_ID) ?: return false
-            val recFile = LocalModelManager.resolveLocalArtifactFile(context, MODEL_REC_ID) ?: return false
-            return try {
-                ocrBackend = OnnxRuntimeOcrBackend(detFile.absolutePath, recFile.absolutePath)
-                true
-            } catch (_: Throwable) {
-                false
-            }
-        }
+        return ocrSlot.ensureInitialized { createOcrBackend(context) }
     }
 
     fun release() {
-        synchronized(ocrLock) {
-            try {
-                ocrBackend?.release()
-            } catch (_: Exception) {
-            } finally {
-                ocrBackend = null
-            }
-        }
+        ocrSlot.release()
     }
 
     /**
@@ -292,8 +276,8 @@ object BillOcrEngine {
         }
     }
 
-    suspend fun decodeQrFromBitmap(bitmap: Bitmap): String? {
-        val mlKitDecoded = try {
+    private suspend fun decodeQrWithMlKit(bitmap: Bitmap): String? {
+        return try {
             val options = BarcodeScannerOptions.Builder()
                 .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
                 .build()
@@ -318,12 +302,24 @@ object BillOcrEngine {
         } catch (_: Throwable) {
             null
         }
-        if (!mlKitDecoded.isNullOrBlank()) return mlKitDecoded
+    }
 
+    private fun extractArgbPixels(bitmap: Bitmap): IntArray {
         val w = bitmap.width
         val h = bitmap.height
         val pixels = IntArray(w * h)
         bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        return pixels
+    }
+
+    suspend fun decodeQrFromBitmap(bitmap: Bitmap): String? {
+        val mlKitDecoded = decodeQrWithMlKit(bitmap)
+        if (!mlKitDecoded.isNullOrBlank()) return mlKitDecoded
+
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return null
+        val pixels = extractArgbPixels(bitmap)
         return decodeQrFromArgbPixels(pixels, w, h)
     }
 
@@ -334,11 +330,53 @@ object BillOcrEngine {
         bitmap: Bitmap,
         nowTs: Long = System.currentTimeMillis() / 1000L
     ): BillScanOutcome {
-        val qrText = decodeQrFromBitmap(bitmap)
+        return scanBillBitmapInternal(
+            context = context,
+            core = core,
+            sourceCardId = sourceCardId,
+            bitmap = bitmap,
+            nowTs = nowTs
+        )
+    }
+
+    @VisibleForTesting
+    internal suspend fun scanBillBitmapInternal(
+        context: Context?,
+        core: ArgonCoreInterface,
+        sourceCardId: String,
+        bitmap: Bitmap,
+        nowTs: Long = System.currentTimeMillis() / 1000L,
+        mlKitDecoder: suspend (Bitmap) -> String? = ::decodeQrWithMlKit,
+        pixelExtractor: (Bitmap) -> IntArray = ::extractArgbPixels
+    ): BillScanOutcome {
         val w = bitmap.width
         val h = bitmap.height
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        if (w <= 0 || h <= 0) {
+            return submitExtractedBillTextToCore(
+                core = core,
+                sourceCardId = sourceCardId,
+                rawText = "",
+                ocrLines = emptyList(),
+                nowTs = nowTs
+            )
+        }
+
+        val mlKitQr = mlKitDecoder(bitmap)
+        if (!mlKitQr.isNullOrBlank() && parseSoliqQrUrl(mlKitQr) != null) {
+            return scanBillPixelsInternal(
+                context = context,
+                core = core,
+                sourceCardId = sourceCardId,
+                argbPixels = IntArray(0),
+                width = w,
+                height = h,
+                predecodedQr = mlKitQr,
+                nowTs = nowTs
+            )
+        }
+
+        val pixels = pixelExtractor(bitmap)
+        val qrText = mlKitQr?.takeIf { it.isNotBlank() } ?: decodeQrFromArgbPixels(pixels, w, h)
         return scanBillPixelsInternal(
             context = context,
             core = core,
@@ -409,18 +447,14 @@ object BillOcrEngine {
             )
         }
 
-        if (context != null && ocrBackend == null) {
-            initialize(context)
-        }
-        val backend = ocrBackend
-        val lines = if (backend != null) {
+        val lines = ocrSlot.withBackend(
+            createIfAbsent = if (context != null) { { createOcrBackend(context) } } else null
+        ) { backend ->
             val boxes = runCatching { backend.detectTextBoxes(argbPixels, width, height) }.getOrDefault(emptyList())
             boxes.mapNotNull { box ->
                 runCatching { backend.recognizeTextLine(argbPixels, width, height, box) }.getOrNull()
             }
-        } else {
-            emptyList()
-        }
+        } ?: emptyList()
 
         val rawText = lines.joinToString("\n") { it.text }.trim()
         return submitExtractedBillTextToCore(
@@ -636,18 +670,10 @@ object BillOcrEngine {
                     if (cy < minY) minY = cy
                     if (cy > maxY) maxY = cy
 
-                    val neighbors = intArrayOf(
-                        if (cx > 0) idx - 1 else -1,
-                        if (cx + 1 < mapW) idx + 1 else -1,
-                        if (cy > 0) idx - mapW else -1,
-                        if (cy + 1 < mapH) idx + mapW else -1
-                    )
-                    for (nIdx in neighbors) {
-                        if (nIdx >= 0 && !visited[nIdx] && probMap[nIdx] >= thresh) {
-                            visited[nIdx] = true
-                            queue[tail++] = nIdx
-                        }
-                    }
+                    if (cx > 0) tail = enqueueNeighborIfActive(idx - 1, probMap, thresh, visited, queue, tail)
+                    if (cx + 1 < mapW) tail = enqueueNeighborIfActive(idx + 1, probMap, thresh, visited, queue, tail)
+                    if (cy > 0) tail = enqueueNeighborIfActive(idx - mapW, probMap, thresh, visited, queue, tail)
+                    if (cy + 1 < mapH) tail = enqueueNeighborIfActive(idx + mapW, probMap, thresh, visited, queue, tail)
                 }
 
                 val compW = maxX - minX + 1
@@ -667,6 +693,22 @@ object BillOcrEngine {
         }
 
         return boxes.sortedWith(compareBy<OcrBox> { it.top / 16 }.thenBy { it.left })
+    }
+
+    private fun enqueueNeighborIfActive(
+        nIdx: Int,
+        probMap: FloatArray,
+        thresh: Float,
+        visited: BooleanArray,
+        queue: IntArray,
+        tail: Int
+    ): Int {
+        if (!visited[nIdx] && probMap[nIdx] >= thresh) {
+            visited[nIdx] = true
+            queue[tail] = nIdx
+            return tail + 1
+        }
+        return tail
     }
 
     internal fun preprocessRecognitionCrop(

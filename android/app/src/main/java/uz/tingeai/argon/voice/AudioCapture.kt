@@ -11,9 +11,12 @@ import androidx.annotation.VisibleForTesting
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import uz.tingeai.argon.llm.LocalModelManager
 import java.io.File
 import java.util.Arrays
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 /**
@@ -39,102 +42,20 @@ class AudioCapture(
         fun close()
     }
 
-    /**
-     * Записывает фрагмент речи в памяти и передаёт нормализованный PCM `FloatArray` в [onAudioReady],
-     * после чего гарантированно зануляет все временные буферы (`Arrays.fill(..., 0)`).
-     */
-    @SuppressLint("MissingPermission")
-    fun capturePushToTalkInMemory(
-        shouldContinueRecording: () -> Boolean,
-        onAudioReady: (FloatArray) -> Unit
-    ) {
-        val minBufBytes = AudioRecord.getMinBufferSize(
-            sampleRateHz,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(sampleRateHz * 2 / 5)
-
-        val maxSamples = sampleRateHz * maxDurationSeconds
-        val pcmShortBuffer = ShortArray(maxSamples)
-        var totalSamples = 0
-        var floatSamples = FloatArray(0)
-
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            sampleRateHz,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBufBytes
-        )
-        val vad = createVadEngine(sileroVadModelPath, sampleRateHz)
-
-        try {
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) return
-            recorder.startRecording()
-
-            val frameSize = frameSizeSamples(sampleRateHz) // 20 мс кадр
-
-            while (shouldContinueRecording() && totalSamples < maxSamples) {
-                val toRead = minOf(frameSize, maxSamples - totalSamples)
-                val read = recorder.read(pcmShortBuffer, totalSamples, toRead)
-                if (read <= 0) break
-
-                val frameOffset = totalSamples
-                totalSamples += read
-
-                if (vad.processShortFrame(pcmShortBuffer, frameOffset, read)) {
-                    break
-                }
-            }
-
-            if (totalSamples > 0) {
-                floatSamples = FloatArray(totalSamples) { i ->
-                    pcmShortBuffer[i] / 32768.0f
-                }
-                onAudioReady(floatSamples)
-            }
-        } finally {
-            try {
-                vad.close()
-            } catch (_: Exception) {
-            }
-            try {
-                if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    recorder.stop()
-                }
-            } catch (_: Exception) {
-            }
-            recorder.release()
-            Arrays.fill(pcmShortBuffer, 0.toShort())
-            if (floatSamples.isNotEmpty()) {
-                Arrays.fill(floatSamples, 0.0f)
-            }
-        }
+    internal interface SileroNativeVadHandle {
+        fun acceptWaveform(samples: FloatArray)
+        fun isSpeechDetected(): Boolean
+        fun empty(): Boolean
+        fun pop()
+        fun reset()
+        fun release()
     }
 
-    internal fun createVadEngine(
-        modelPath: String? = sileroVadModelPath,
-        sampleRate: Int = sampleRateHz
-    ): VadEngine {
-        if (!modelPath.isNullOrBlank() && sampleRate == 16_000) {
-            val file = File(modelPath)
-            if (file.isFile && file.length() > 0L) {
-                try {
-                    return SileroSherpaVadEngine(file.absolutePath, sampleRate)
-                } catch (_: Throwable) {
-                    // Clean fallback when native JNI is unavailable (e.g. JVM unit tests)
-                }
-            }
-        }
-        return AdaptiveVadTracker()
-    }
-
-    internal class SileroSherpaVadEngine(
+    private class SherpaVadHandle(
         modelPath: String,
-        sampleRateHz: Int = 16_000,
-        private val windowSamples: Int = SILERO_WINDOW_SAMPLES,
-        private val maxSilentWindows: Int = SILERO_TRAILING_SILENCE_WINDOWS
-    ) : VadEngine {
+        sampleRateHz: Int,
+        windowSamples: Int
+    ) : SileroNativeVadHandle {
         private val vad = Vad(
             assetManager = null,
             config = VadModelConfig(
@@ -152,19 +73,171 @@ class AudioCapture(
                 debug = false
             )
         )
+
+        override fun acceptWaveform(samples: FloatArray) = vad.acceptWaveform(samples)
+        override fun isSpeechDetected(): Boolean = vad.isSpeechDetected()
+        override fun empty(): Boolean = vad.empty()
+        override fun pop() = vad.pop()
+        override fun reset() {
+            vad.clear()
+            vad.reset()
+        }
+        override fun release() = vad.release()
+    }
+
+    /**
+     * Записывает фрагмент речи в памяти и передаёт нормализованный PCM `FloatArray` в [onAudioReady],
+     * после чего гарантированно зануляет все временные буферы (`Arrays.fill(..., 0)`).
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun capturePushToTalkInMemory(
+        shouldContinueRecording: () -> Boolean,
+        onAudioReady: (FloatArray) -> Unit
+    ) {
+        val minBufBytes = AudioRecord.getMinBufferSize(
+            sampleRateHz,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(sampleRateHz * 2 / 5)
+
+        val recorder = AudioRecord(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            sampleRateHz,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            minBufBytes
+        )
+        val vad = createVadEngine(sileroVadModelPath, sampleRateHz)
+
+        try {
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) return
+            recorder.startRecording()
+
+            runCaptureLoop(
+                readFrame = { buf, offset, len -> recorder.read(buf, offset, len) },
+                vad = vad,
+                shouldContinueRecording = shouldContinueRecording,
+                onAudioReady = onAudioReady
+            )
+        } finally {
+            try {
+                vad.close()
+            } catch (_: Exception) {
+            }
+            try {
+                if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    recorder.stop()
+                }
+            } catch (_: Exception) {
+            }
+            recorder.release()
+        }
+    }
+
+    @VisibleForTesting
+    internal suspend fun runCaptureLoop(
+        readFrame: (ShortArray, Int, Int) -> Int,
+        vad: VadEngine,
+        shouldContinueRecording: () -> Boolean,
+        onAudioReady: (FloatArray) -> Unit
+    ) {
+        val maxSamples = sampleRateHz * maxDurationSeconds
+        val pcmShortBuffer = ShortArray(maxSamples)
+        var totalSamples = 0
+        var floatSamples = FloatArray(0)
+
+        try {
+            val frameSize = frameSizeSamples(sampleRateHz) // 20 мс кадр
+
+            while (shouldContinueRecording() && totalSamples < maxSamples) {
+                currentCoroutineContext().ensureActive()
+                val toRead = minOf(frameSize, maxSamples - totalSamples)
+                val read = readFrame(pcmShortBuffer, totalSamples, toRead)
+                if (read <= 0) break
+
+                val frameOffset = totalSamples
+                totalSamples += read
+
+                if (vad.processShortFrame(pcmShortBuffer, frameOffset, read)) {
+                    break
+                }
+            }
+
+            currentCoroutineContext().ensureActive()
+            if (totalSamples > 0) {
+                floatSamples = FloatArray(totalSamples) { i ->
+                    pcmShortBuffer[i] / 32768.0f
+                }
+                onAudioReady(floatSamples)
+            }
+        } finally {
+            Arrays.fill(pcmShortBuffer, 0.toShort())
+            if (floatSamples.isNotEmpty()) {
+                Arrays.fill(floatSamples, 0.0f)
+            }
+        }
+    }
+
+    internal fun createVadEngine(
+        modelPath: String? = sileroVadModelPath,
+        sampleRate: Int = sampleRateHz
+    ): VadEngine {
+        if (!modelPath.isNullOrBlank() && sampleRate == 16_000) {
+            val file = File(modelPath)
+            if (file.isFile && file.length() > 0L) {
+                try {
+                    return acquireSileroVadEngine(file.absolutePath, sampleRate)
+                } catch (_: Throwable) {
+                    // Clean fallback when native JNI is unavailable (e.g. JVM unit tests)
+                }
+            }
+        }
+        return AdaptiveVadTracker()
+    }
+
+    internal class SileroSherpaVadEngine(
+        private val nativeVad: SileroNativeVadHandle,
+        private val windowSamples: Int = SILERO_WINDOW_SAMPLES,
+        private val maxSilentWindows: Int = SILERO_TRAILING_SILENCE_WINDOWS,
+        private val onReturnToPool: ((SileroSherpaVadEngine) -> Unit)? = null
+    ) : VadEngine {
         private val windowBuffer = FloatArray(windowSamples)
+        private val destroyed = AtomicBoolean(false)
         private var buffered = 0
         private var speechDetected = false
         private var silentWindowsAfterSpeech = 0
+
+        internal var inUse: Boolean = false
+        internal var destroyOnReturn: Boolean = false
+
+        constructor(
+            modelPath: String,
+            sampleRateHz: Int = 16_000,
+            windowSamples: Int = SILERO_WINDOW_SAMPLES,
+            maxSilentWindows: Int = SILERO_TRAILING_SILENCE_WINDOWS
+        ) : this(
+            nativeVad = SherpaVadHandle(modelPath, sampleRateHz, windowSamples),
+            windowSamples = windowSamples,
+            maxSilentWindows = maxSilentWindows,
+            onReturnToPool = null
+        )
+
+        internal fun resetForReuse() {
+            Arrays.fill(windowBuffer, 0.0f)
+            buffered = 0
+            speechDetected = false
+            silentWindowsAfterSpeech = 0
+            nativeVad.reset()
+        }
 
         override fun processShortFrame(samples: ShortArray, offset: Int, length: Int): Boolean {
             for (i in 0 until length) {
                 windowBuffer[buffered++] = samples[offset + i] / 32768.0f
                 if (buffered == windowSamples) {
-                    vad.acceptWaveform(windowBuffer)
-                    val activeSpeech = vad.isSpeechDetected() || !vad.empty()
-                    while (!vad.empty()) {
-                        vad.pop()
+                    nativeVad.acceptWaveform(windowBuffer)
+                    val activeSpeech = nativeVad.isSpeechDetected() || !nativeVad.empty()
+                    while (!nativeVad.empty()) {
+                        nativeVad.pop()
                     }
                     if (activeSpeech) {
                         speechDetected = true
@@ -187,8 +260,20 @@ class AudioCapture(
         override fun isNeuralSileroVad(): Boolean = true
 
         override fun close() {
-            Arrays.fill(windowBuffer, 0.0f)
-            vad.release()
+            val poolReturn = onReturnToPool
+            if (poolReturn != null) {
+                runCatching { resetForReuse() }
+                poolReturn(this)
+            } else {
+                destroyNative()
+            }
+        }
+
+        internal fun destroyNative() {
+            if (destroyed.compareAndSet(false, true)) {
+                Arrays.fill(windowBuffer, 0.0f)
+                nativeVad.release()
+            }
         }
     }
 
@@ -264,6 +349,118 @@ class AudioCapture(
         internal const val TRAILING_SILENCE_FRAMES: Int = 50 // 50 * 20 мс = 1.0 с
         internal const val SILERO_WINDOW_SAMPLES: Int = 512 // 32 мс при 16 кГц
         internal const val SILERO_TRAILING_SILENCE_WINDOWS: Int = 31 // ~1.0 с при 32 мс окнах
+
+        private data class SileroVadCacheKey(
+            val modelPath: String,
+            val sampleRateHz: Int
+        )
+
+        private val vadCacheLock = Any()
+        private var cachedSileroKey: SileroVadCacheKey? = null
+        private var cachedSileroEngine: SileroSherpaVadEngine? = null
+
+        @VisibleForTesting
+        @Volatile
+        internal var sileroVadHandleFactoryOverride: ((String, Int) -> SileroNativeVadHandle)? = null
+
+        internal fun acquireSileroVadEngine(
+            modelPath: String,
+            sampleRateHz: Int
+        ): SileroSherpaVadEngine {
+            val key = SileroVadCacheKey(modelPath, sampleRateHz)
+            var retiredEngine: SileroSherpaVadEngine? = null
+            var canCacheNew = false
+
+            synchronized(vadCacheLock) {
+                val existing = cachedSileroEngine
+                if (existing != null && cachedSileroKey == key && !existing.inUse && !existing.destroyOnReturn) {
+                    existing.inUse = true
+                    existing.resetForReuse()
+                    return existing
+                }
+                if (existing != null && cachedSileroKey != key) {
+                    cachedSileroEngine = null
+                    cachedSileroKey = null
+                    if (existing.inUse) {
+                        existing.destroyOnReturn = true
+                    } else {
+                        retiredEngine = existing
+                    }
+                }
+                canCacheNew = (cachedSileroEngine == null)
+            }
+
+            retiredEngine?.let { runCatching { it.destroyNative() } }
+
+            val handle = sileroVadHandleFactoryOverride?.invoke(modelPath, sampleRateHz)
+                ?: SherpaVadHandle(modelPath, sampleRateHz, SILERO_WINDOW_SAMPLES)
+
+            if (!canCacheNew) {
+                return SileroSherpaVadEngine(
+                    nativeVad = handle,
+                    windowSamples = SILERO_WINDOW_SAMPLES,
+                    maxSilentWindows = SILERO_TRAILING_SILENCE_WINDOWS,
+                    onReturnToPool = null
+                )
+            }
+
+            var discardDuplicate: SileroSherpaVadEngine? = null
+            val engine = SileroSherpaVadEngine(
+                nativeVad = handle,
+                windowSamples = SILERO_WINDOW_SAMPLES,
+                maxSilentWindows = SILERO_TRAILING_SILENCE_WINDOWS,
+                onReturnToPool = ::returnSileroVadEngine
+            )
+            synchronized(vadCacheLock) {
+                if (cachedSileroEngine == null) {
+                    engine.inUse = true
+                    cachedSileroKey = key
+                    cachedSileroEngine = engine
+                    return engine
+                }
+                // Another thread filled the cache while we constructed; keep as non-pooled for this call.
+                discardDuplicate = SileroSherpaVadEngine(
+                    nativeVad = handle,
+                    windowSamples = SILERO_WINDOW_SAMPLES,
+                    maxSilentWindows = SILERO_TRAILING_SILENCE_WINDOWS,
+                    onReturnToPool = null
+                )
+            }
+            return discardDuplicate!!
+        }
+
+        private fun returnSileroVadEngine(engine: SileroSherpaVadEngine) {
+            val shouldDestroy = synchronized(vadCacheLock) {
+                engine.inUse = false
+                if (engine.destroyOnReturn || cachedSileroEngine !== engine) {
+                    if (cachedSileroEngine === engine) {
+                        cachedSileroEngine = null
+                        cachedSileroKey = null
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldDestroy) {
+                runCatching { engine.destroyNative() }
+            }
+        }
+
+        fun releaseCachedVad() {
+            val toDestroy = synchronized(vadCacheLock) {
+                val existing = cachedSileroEngine
+                cachedSileroEngine = null
+                cachedSileroKey = null
+                if (existing != null) {
+                    existing.destroyOnReturn = true
+                    if (!existing.inUse) existing else null
+                } else {
+                    null
+                }
+            }
+            toDestroy?.let { runCatching { it.destroyNative() } }
+        }
 
         fun withContext(
             context: Context,

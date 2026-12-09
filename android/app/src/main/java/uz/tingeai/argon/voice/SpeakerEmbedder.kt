@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.annotation.VisibleForTesting
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
+import uz.tingeai.argon.ManagedBackendSlot
 import uz.tingeai.argon.llm.LocalModelManager
 import java.io.File
 import kotlin.math.PI
@@ -90,10 +91,7 @@ object SpeakerEmbedder {
         }
     }
 
-    @Volatile
-    private var neuralBackend: NeuralSpeakerBackend? = null
-
-    private val neuralLock = Any()
+    private val neuralSlot = ManagedBackendSlot<NeuralSpeakerBackend> { it.release() }
 
     private class MelFilterbank(
         val minBins: IntArray,
@@ -129,40 +127,26 @@ object SpeakerEmbedder {
 
     @VisibleForTesting
     internal fun setNeuralBackendForTest(backend: NeuralSpeakerBackend?) {
-        synchronized(neuralLock) {
-            neuralBackend?.release()
-            neuralBackend = backend
-        }
+        neuralSlot.setForTest(backend)
     }
 
-    fun isNeuralOnnxReady(): Boolean = neuralBackend != null
+    fun isNeuralOnnxReady(): Boolean = neuralSlot.isReady()
 
-    fun activeModelId(): String = neuralBackend?.modelId ?: DEFAULT_MODEL_ID
+    fun activeModelId(): String = neuralSlot.currentOrNull()?.modelId ?: DEFAULT_MODEL_ID
+
+    private fun createNeuralBackend(context: Context): NeuralSpeakerBackend? {
+        val resolved = LocalModelManager.resolveLocalArtifactByKind(context, "SPEAKER_EMBEDDING")
+            ?: return null
+        val (entry, modelFile) = resolved
+        return SherpaCamPlusBackend(entry.id, modelFile)
+    }
 
     fun initializeNeuralExtractor(context: Context): Boolean {
-        synchronized(neuralLock) {
-            if (neuralBackend != null) return true
-            val resolved = LocalModelManager.resolveLocalArtifactByKind(context, "SPEAKER_EMBEDDING")
-                ?: return false
-            val (entry, modelFile) = resolved
-            return try {
-                neuralBackend = SherpaCamPlusBackend(entry.id, modelFile)
-                true
-            } catch (_: Throwable) {
-                false
-            }
-        }
+        return neuralSlot.ensureInitialized { createNeuralBackend(context) }
     }
 
     fun closeNeuralExtractor() {
-        synchronized(neuralLock) {
-            try {
-                neuralBackend?.release()
-            } catch (_: Exception) {
-            } finally {
-                neuralBackend = null
-            }
-        }
+        neuralSlot.release()
     }
 
     /**
@@ -173,27 +157,32 @@ object SpeakerEmbedder {
         pcmFloatMono16k: FloatArray,
         context: Context? = null
     ): SpeakerEmbeddingResult {
-        if (context != null && neuralBackend == null) {
-            initializeNeuralExtractor(context)
-        }
-        val backend = neuralBackend
-        if (backend != null && hasSufficientSignalEnergy(pcmFloatMono16k)) {
-            val sanitized = sanitizeWaveform(pcmFloatMono16k)
-            val rawNeural = try {
-                backend.computeEmbedding(sanitized, SAMPLE_RATE_HZ)
-            } catch (_: Throwable) {
-                null
-            }
-            if (rawNeural != null && rawNeural.isNotEmpty()) {
-                val normalized = l2Normalize(rawNeural)
-                if (normalized != null) {
-                    return SpeakerEmbeddingResult(
-                        embedding = FloatArrayList(normalized),
-                        modelId = backend.modelId,
-                        isNeuralOnnx = true
-                    )
+        if (hasSufficientSignalEnergy(pcmFloatMono16k)) {
+            val neuralResult = neuralSlot.withBackend(
+                createIfAbsent = if (context != null) { { createNeuralBackend(context) } } else null
+            ) { backend ->
+                val sanitized = sanitizeWaveform(pcmFloatMono16k)
+                val rawNeural = try {
+                    backend.computeEmbedding(sanitized, SAMPLE_RATE_HZ)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (rawNeural != null && rawNeural.isNotEmpty()) {
+                    val normalized = l2Normalize(rawNeural)
+                    if (normalized != null) {
+                        SpeakerEmbeddingResult(
+                            embedding = FloatArrayList(normalized),
+                            modelId = backend.modelId,
+                            isNeuralOnnx = true
+                        )
+                    } else {
+                        null
+                    }
+                } else {
+                    null
                 }
             }
+            if (neuralResult != null) return neuralResult
         }
         return SpeakerEmbeddingResult(
             embedding = extractEmbeddingInMemory(pcmFloatMono16k),

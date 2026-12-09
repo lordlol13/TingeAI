@@ -119,10 +119,12 @@ object AppLockManager {
     // --- Android SharedPreferences обёртка ---
 
     fun isPinSet(context: Context): Boolean {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val salt = prefs.getString(KEY_PIN_SALT_HEX, null)
-        val hash = prefs.getString(KEY_PIN_HASH_HEX, null)
-        return !salt.isNullOrBlank() && !hash.isNullOrBlank()
+        return synchronized(lock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val salt = prefs.getString(KEY_PIN_SALT_HEX, null)
+            val hash = prefs.getString(KEY_PIN_HASH_HEX, null)
+            !salt.isNullOrBlank() && !hash.isNullOrBlank()
+        }
     }
 
     @VisibleForTesting
@@ -262,13 +264,28 @@ object AppLockManager {
         nowMs: Long,
         elapsedRealtimeMs: Long?
     ): Long {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return computeRemainingLockoutFromPrefs(prefs, nowMs, elapsedRealtimeMs)
+        return synchronized(lock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            computeRemainingLockoutFromPrefs(prefs, nowMs, elapsedRealtimeMs)
+        }
+    }
+
+    @VisibleForTesting
+    internal fun getLockoutRemainingMsWithPrefs(
+        prefs: SharedPreferences,
+        nowMs: Long,
+        elapsedRealtimeMs: Long?
+    ): Long {
+        return synchronized(lock) {
+            computeRemainingLockoutFromPrefs(prefs, nowMs, elapsedRealtimeMs)
+        }
     }
 
     fun getFailedAttempts(context: Context): Int {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getInt(KEY_FAILED_ATTEMPTS, 0)
+        return synchronized(lock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.getInt(KEY_FAILED_ATTEMPTS, 0)
+        }
     }
 
     fun resetLockoutOnBiometricSuccess(context: Context) {
@@ -337,14 +354,16 @@ object AppLockManager {
         nowMs: Long,
         elapsedRealtimeMs: Long?
     ): Long {
-        return computeEffectiveRemainingLockoutMs(
-            lockoutUntilWallMs = prefs.getLong(KEY_LOCKOUT_UNTIL_MS, 0L),
-            lockoutDurationMs = prefs.getLong(KEY_LOCKOUT_DURATION_MS, 0L),
-            lockoutStartedWallMs = prefs.getLong(KEY_LOCKOUT_STARTED_WALL_MS, 0L),
-            lockoutStartedElapsedMs = prefs.getLong(KEY_LOCKOUT_STARTED_ELAPSED_MS, -1L),
-            nowMs = nowMs,
-            elapsedRealtimeMs = elapsedRealtimeMs
-        )
+        return synchronized(lock) {
+            computeEffectiveRemainingLockoutMs(
+                lockoutUntilWallMs = prefs.getLong(KEY_LOCKOUT_UNTIL_MS, 0L),
+                lockoutDurationMs = prefs.getLong(KEY_LOCKOUT_DURATION_MS, 0L),
+                lockoutStartedWallMs = prefs.getLong(KEY_LOCKOUT_STARTED_WALL_MS, 0L),
+                lockoutStartedElapsedMs = prefs.getLong(KEY_LOCKOUT_STARTED_ELAPSED_MS, -1L),
+                nowMs = nowMs,
+                elapsedRealtimeMs = elapsedRealtimeMs
+            )
+        }
     }
 
     private fun clearLockoutFields(editor: SharedPreferences.Editor): SharedPreferences.Editor {
@@ -367,13 +386,17 @@ object AppLockManager {
     }
 
     fun isDemoModeSkipped(context: Context): Boolean {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_DEMO_SKIPPED, false)
+        return synchronized(lock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.getBoolean(KEY_DEMO_SKIPPED, false)
+        }
     }
 
     fun setDemoModeSkipped(context: Context, skipped: Boolean) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putBoolean(KEY_DEMO_SKIPPED, skipped).commit()
+        synchronized(lock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean(KEY_DEMO_SKIPPED, skipped).commit()
+        }
     }
 
     private fun bytesToHex(bytes: ByteArray): String {

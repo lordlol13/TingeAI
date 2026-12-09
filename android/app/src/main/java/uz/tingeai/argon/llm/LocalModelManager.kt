@@ -32,6 +32,9 @@ import java.net.URL
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.CoroutineContext
 
 data class ModelCatalogEntry(
     val id: String,
@@ -98,7 +101,13 @@ object LocalModelManager {
     private const val KEY_CACHED_SHA256 = "verified_model_sha256"
     private const val KEY_CACHED_SIZE_BYTES = "verified_model_size_bytes"
     private const val KEY_CACHED_LAST_MODIFIED_MS = "verified_model_last_modified_ms"
-    private val downloadMutex = Mutex()
+    private val downloadMutexes = ConcurrentHashMap<String, Mutex>()
+
+    @VisibleForTesting
+    internal fun downloadMutexForKind(kind: String): Mutex {
+        val key = kind.trim().uppercase(Locale.US).ifEmpty { "UNKNOWN" }
+        return downloadMutexes.computeIfAbsent(key) { Mutex() }
+    }
 
     fun parseCatalogEntries(modelsJson: String): List<ModelCatalogEntry> {
         val root = JSONObject(modelsJson)
@@ -334,16 +343,20 @@ object LocalModelManager {
                 File(dir, "joiner.onnx").isFile)
     }
 
-    fun computeSha256Hex(file: File): String {
+    fun computeSha256Hex(file: File): String = computeSha256Hex(file, coroutineContext = null)
+
+    fun computeSha256Hex(file: File, coroutineContext: CoroutineContext?): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(64 * 1024)
         FileInputStream(file).use { input ->
             while (true) {
+                coroutineContext?.ensureActive()
                 val read = input.read(buf)
                 if (read <= 0) break
                 digest.update(buf, 0, read)
             }
         }
+        coroutineContext?.ensureActive()
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
@@ -504,7 +517,7 @@ object LocalModelManager {
         networkStateProvider: () -> NetworkMeteredState = { NetworkMeteredState.UNKNOWN },
         onProgress: (ModelDownloadState) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
-        downloadMutex.withLock {
+        downloadMutexForKind(entry.kind).withLock {
             try {
                 if (entry.sha256.isBlank()) {
                     val err = "В каталоге models.json отсутствует SHA-256 модели (${entry.id})"
@@ -519,7 +532,7 @@ object LocalModelManager {
 
                 if (destFile.exists() && (entry.sizeBytes <= 0L || destFile.length() == entry.sizeBytes)) {
                     onProgress(ModelDownloadState.Verifying)
-                    val actual = computeSha256Hex(destFile)
+                    val actual = computeSha256Hex(destFile, coroutineContext)
                     if (actual.equals(entry.sha256, ignoreCase = true)) {
                         val nowSec = System.currentTimeMillis() / 1000L
                         registerCatalogEntryIfSupported(core, entry, destFile, actual, nowSec)
@@ -576,7 +589,7 @@ object LocalModelManager {
                             partFile.length() > entry.sizeBytes -> quarantineCorruptFile(modelsDir, partFile)
                             partFile.length() == entry.sizeBytes -> {
                                 onProgress(ModelDownloadState.Verifying)
-                                val candidateSha = computeSha256Hex(partFile)
+                                val candidateSha = computeSha256Hex(partFile, coroutineContext)
                                 if (candidateSha.equals(entry.sha256, ignoreCase = true)) {
                                     alreadyCompletePart = true
                                     finalSha = candidateSha
@@ -661,7 +674,7 @@ object LocalModelManager {
                     }
 
                     onProgress(ModelDownloadState.Verifying)
-                    finalSha = computeSha256Hex(partFile)
+                    finalSha = computeSha256Hex(partFile, coroutineContext)
                     if (finalSha.equals(entry.sha256, ignoreCase = true)) {
                         verifiedOk = true
                         break
@@ -888,7 +901,7 @@ object LocalModelManager {
         context: Context,
         core: ArgonCoreInterface,
         catalogOverride: ModelCatalogEntry? = null,
-        hashCompute: (File) -> String = ::computeSha256Hex
+        hashCompute: ((File) -> String)? = null
     ): Result<LlmInfo> =
         withContext(Dispatchers.IO) {
             try {
@@ -902,7 +915,8 @@ object LocalModelManager {
                 }
                 val (entry, modelFile) = resolved
                 val prefs = context.getSharedPreferences(PREFS_MODEL_CACHE, Context.MODE_PRIVATE)
-                loadModelIfPresentWithPrefs(modelFile, prefs, core, entry, hashCompute)
+                val effectiveHashCompute = hashCompute ?: { f -> computeSha256Hex(f, coroutineContext) }
+                loadModelIfPresentWithPrefs(modelFile, prefs, core, entry, effectiveHashCompute)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

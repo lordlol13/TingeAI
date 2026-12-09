@@ -1,19 +1,21 @@
 package uz.tingeai.argon.notifications
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.argon_core.ArgonCoreInterface
 import uniffi.argon_core.IngestOutcome
 import uz.tingeai.argon.EngineHolder
 import uz.tingeai.argon.MainActivity
+import java.lang.ref.WeakReference
 import java.util.Locale
 
 /**
@@ -25,6 +27,12 @@ class ShareReceiverActivity : Activity() {
     companion object {
         const val EXTRA_SHARED_MESSAGE_TEXT = "uz.tingeai.argon.EXTRA_SHARED_MESSAGE_TEXT"
         const val EXTRA_SHARED_SOURCE_CHANNEL = "uz.tingeai.argon.EXTRA_SHARED_SOURCE_CHANNEL"
+        private const val SHARE_HANDOFF_TIMEOUT_MS = 15_000L
+
+        private val appShareScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        @Volatile
+        internal var testCoreProviderOverride: ((Context) -> ArgonCoreInterface)? = null
 
         internal fun isPlainTextMimeType(mimeType: String?): Boolean {
             val normalized = mimeType?.trim()?.lowercase(Locale.US) ?: return false
@@ -117,61 +125,83 @@ class ShareReceiverActivity : Activity() {
         val channel: String
     )
 
-    private val shareScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        if (intent?.action != Intent.ACTION_SEND || !isPlainTextMimeType(intent.type)) {
+        val incomingAction = intent?.action
+        val incomingMimeType = intent?.type
+        if (incomingAction != Intent.ACTION_SEND || !isPlainTextMimeType(incomingMimeType)) {
             launchMainAndFinish(null, "SMS")
             return
         }
 
-        val sharedText = (intent.getStringExtra(Intent.EXTRA_TEXT)
+        val sharedTextRaw = (intent.getStringExtra(Intent.EXTRA_TEXT)
             ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
-            ?.trim()
-            .orEmpty()
+        val sharedText = sharedTextRaw?.trim().orEmpty()
         if (sharedText.isEmpty()) {
             launchMainAndFinish(null, "SMS")
             return
         }
 
         val appCtx = applicationContext
-        val incomingIntent = intent
         val refHost = referrer?.host
+        val activityRef = WeakReference(this)
 
-        shareScope.launch {
-            val decision = handleShareIntent(
-                intent = incomingIntent,
-                referrerHost = refHost,
-                nowSec = System.currentTimeMillis() / 1000L,
-                coreProvider = { EngineHolder.get(appCtx) },
-                onVaultUpdated = { EngineHolder.notifyVaultUpdated() }
+        appShareScope.launch {
+            val decision = withTimeoutOrNull(SHARE_HANDOFF_TIMEOUT_MS) {
+                handleShareFields(
+                    action = incomingAction,
+                    mimeType = incomingMimeType,
+                    sharedTextRaw = sharedTextRaw,
+                    referrerHost = refHost,
+                    nowSec = System.currentTimeMillis() / 1000L,
+                    coreProvider = {
+                        testCoreProviderOverride?.invoke(appCtx)
+                            ?: EngineHolder.getCoreOnly(appCtx)
+                    },
+                    onVaultUpdated = { EngineHolder.notifyVaultUpdated() }
+                )
+            } ?: ShareIngestDecision(
+                forwardText = sharedText,
+                toastMsg = null,
+                channel = resolveSourceChannel(refHost)
             )
 
             withContext(Dispatchers.Main) {
                 if (!decision.toastMsg.isNullOrEmpty()) {
                     Toast.makeText(appCtx, decision.toastMsg, Toast.LENGTH_SHORT).show()
                 }
-                launchMainAndFinish(decision.forwardText, decision.channel)
+                val activity = activityRef.get()
+                if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+                    activity.launchMainAndFinish(decision.forwardText, decision.channel)
+                } else if (!decision.forwardText.isNullOrEmpty()) {
+                    val fallbackIntent = buildMainLaunchIntent(
+                        context = appCtx,
+                        forwardText = decision.forwardText,
+                        forwardChannel = decision.channel
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    appCtx.startActivity(fallbackIntent)
+                }
             }
         }
     }
 
-    private fun launchMainAndFinish(forwardText: String?, forwardChannel: String) {
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
+    private fun buildMainLaunchIntent(
+        context: Context,
+        forwardText: String?,
+        forwardChannel: String
+    ): Intent {
+        return Intent(context, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             if (!forwardText.isNullOrEmpty()) {
                 putExtra(EXTRA_SHARED_MESSAGE_TEXT, forwardText)
                 putExtra(EXTRA_SHARED_SOURCE_CHANNEL, forwardChannel)
             }
         }
-        startActivity(launchIntent)
-        finish()
     }
 
-    override fun onDestroy() {
-        shareScope.cancel()
-        super.onDestroy()
+    private fun launchMainAndFinish(forwardText: String?, forwardChannel: String) {
+        startActivity(buildMainLaunchIntent(this, forwardText, forwardChannel))
+        finish()
     }
 }
