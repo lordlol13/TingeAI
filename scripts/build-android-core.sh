@@ -27,17 +27,43 @@ else
 fi
 
 echo "==> [2/3] Generating Kotlin UniFFI bindings from $HOST_LIB..."
-mkdir -p bindings/kotlin
-cargo run --release -p argon-core --bin uniffi-bindgen -- generate \
+BINDGEN_ARGS=(--release -p argon-core --bin uniffi-bindgen)
+if grep -qE '^[[:space:]]*uniffi-cli[[:space:]]*=' crates/argon-core/Cargo.toml; then
+  if [[ -n "$FEATURE_FLAGS" ]]; then
+    BINDGEN_ARGS+=(--features "${FEATURE_FLAGS},uniffi-cli")
+  else
+    BINDGEN_ARGS+=(--features "uniffi-cli")
+  fi
+elif [[ -n "$FEATURE_FLAGS" ]]; then
+  BINDGEN_ARGS+=(--features "$FEATURE_FLAGS")
+fi
+
+mkdir -p android/app/src/main/java/uniffi/argon_core
+cargo run "${BINDGEN_ARGS[@]}" -- generate \
   --library "$HOST_LIB" \
   --language kotlin \
-  --out-dir bindings/kotlin \
+  --out-dir android/app/src/main/java \
   --metadata-no-deps \
   --no-format
 
-mkdir -p android/app/src/main/java/uniffi/argon_core
-cp bindings/kotlin/uniffi/argon_core/argon_core.kt android/app/src/main/java/uniffi/argon_core/argon_core.kt
-echo "    Updated bindings/kotlin/uniffi/argon_core/argon_core.kt and android/app/src/main/java/uniffi/argon_core/argon_core.kt"
+# Guard API 28+ Reference.reachabilityFence for minSdk 26 lint/runtime compatibility
+if grep -qE '^[[:space:]]*java\.lang\.ref\.Reference\.reachabilityFence\(this\)[[:space:]]*$' android/app/src/main/java/uniffi/argon_core/argon_core.kt; then
+  tmp_kt="$(mktemp)"
+  awk '{
+    if ($0 ~ /^[[:space:]]*java\.lang\.ref\.Reference\.reachabilityFence\(this\)[[:space:]]*$/) {
+      match($0, /^[[:space:]]*/)
+      indent = substr($0, RSTART, RLENGTH)
+      print indent "if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {"
+      print indent "    java.lang.ref.Reference.reachabilityFence(this)"
+      print indent "}"
+    } else {
+      print
+    }
+  }' android/app/src/main/java/uniffi/argon_core/argon_core.kt > "$tmp_kt"
+  mv "$tmp_kt" android/app/src/main/java/uniffi/argon_core/argon_core.kt
+fi
+
+echo "    Updated android/app/src/main/java/uniffi/argon_core/argon_core.kt"
 
 echo "==> [3/3] Checking cargo-ndk for Android JNI .so build (ABIs: $ANDROID_ABIS)..."
 NDK_DIR="${ANDROID_NDK_HOME:-${NDK_HOME:-}}"

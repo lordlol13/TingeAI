@@ -87,18 +87,20 @@ if (-not $nodeCmd) {
 
 Write-Host "==> [7/7] Checking static invariants (I-01..I-12) and config sync..."
 
-$bindingFiles = @(
-    (Join-Path $RepoRoot 'bindings\kotlin\uniffi\argon_core\argon_core.kt'),
-    (Join-Path $RepoRoot 'android\app\src\main\java\uniffi\argon_core\argon_core.kt')
-)
-foreach ($binding in $bindingFiles) {
-    if (Test-Path -LiteralPath $binding) {
-        $match = Select-String -LiteralPath $binding -Pattern 'Invest|SavingsGoal|scanBill' -CaseSensitive
-        if ($match) {
-            Write-Error "FAIL [F0.6]: Experimental symbols leaked into $binding"
-            exit 1
-        }
-    }
+$legacyBinding = Join-Path $RepoRoot 'bindings\kotlin\uniffi\argon_core\argon_core.kt'
+if (Test-Path -LiteralPath $legacyBinding) {
+    Write-Error "FAIL [Bindings Hygiene]: Duplicate UniFFI binding found at $legacyBinding (canonical path is android/app/src/main/java/uniffi/argon_core/argon_core.kt)"
+    exit 1
+}
+$binding = Join-Path $RepoRoot 'android\app\src\main\java\uniffi\argon_core\argon_core.kt'
+if (-not (Test-Path -LiteralPath $binding)) {
+    Write-Error "FAIL [F0.6]: Missing canonical UniFFI binding $binding"
+    exit 1
+}
+$match = Select-String -LiteralPath $binding -Pattern 'Invest|SavingsGoal|scanBill' -CaseSensitive
+if ($match) {
+    Write-Error "FAIL [F0.6]: Experimental symbols leaked into $binding"
+    exit 1
 }
 
 $cratesDir = Join-Path $RepoRoot 'crates'

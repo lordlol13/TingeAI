@@ -2,7 +2,6 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -13,98 +12,137 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-fun ensureVerifiedSherpaOnnxAar(): File {
-    val version = "2.0.3"
-    val expectedSize = 39999115L
-    val expectedSha256 = "7744a3a8f08f017d59c2d8ed8d9b700345561f5abe9f4e06dc6eaef3a0b977b4"
-    val downloadUrl =
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/v$version/sherpa-onnx-static-link-onnxruntime-$version.aar"
+abstract class EnsureVerifiedSherpaOnnxAarTask : DefaultTask() {
+    @get:Input
+    abstract val version: Property<String>
 
-    val cacheDir = File(gradle.gradleUserHomeDir, "caches/tingeai-aar/sherpa-onnx-$version")
-    val aarFile = File(cacheDir, "sherpa-onnx-static-link-onnxruntime-$version.aar")
-    val stampFile = File(cacheDir, "sherpa-onnx-static-link-onnxruntime-$version.sha256")
+    @get:Input
+    abstract val expectedSize: Property<Long>
 
-    if (aarFile.isFile &&
-        aarFile.length() == expectedSize &&
-        stampFile.isFile &&
-        stampFile.readText(Charsets.UTF_8).trim().equals(expectedSha256, ignoreCase = true)
-    ) {
-        return aarFile
-    }
+    @get:Input
+    abstract val expectedSha256: Property<String>
 
-    if (gradle.startParameter.isOffline) {
-        throw GradleException(
-            "Offline mode enabled, but cached sherpa-onnx AAR is missing or unverified at ${aarFile.absolutePath}. " +
-                "Run without --offline once to download and verify it."
-        )
-    }
+    @get:Input
+    abstract val downloadUrl: Property<String>
 
-    cacheDir.mkdirs()
-    val tmpFile = File(cacheDir, "${aarFile.name}.part")
-    if (tmpFile.exists()) tmpFile.delete()
+    @get:Input
+    abstract val offlineMode: Property<Boolean>
 
-    var currentUrl = URI(downloadUrl).toURL()
-    var conn: HttpURLConnection? = null
-    for (hop in 0..8) {
-        val c = (currentUrl.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20_000
-            readTimeout = 60_000
-            instanceFollowRedirects = false
+    @get:OutputFile
+    abstract val aarFile: RegularFileProperty
+
+    @get:OutputFile
+    abstract val stampFile: RegularFileProperty
+
+    @TaskAction
+    fun ensure() {
+        val targetAar = aarFile.get().asFile
+        val targetStamp = stampFile.get().asFile
+        val size = expectedSize.get()
+        val sha256 = expectedSha256.get()
+
+        if (targetAar.isFile &&
+            targetAar.length() == size &&
+            targetStamp.isFile &&
+            targetStamp.readText(Charsets.UTF_8).trim().equals(sha256, ignoreCase = true)
+        ) {
+            return
         }
-        val code = c.responseCode
-        if (code in listOf(301, 302, 303, 307, 308)) {
-            val loc = c.getHeaderField("Location")
-            c.disconnect()
-            if (loc.isNullOrBlank()) {
-                throw GradleException("Redirect HTTP $code without Location header for $currentUrl")
-            }
-            val nextUrl = currentUrl.toURI().resolve(loc).toURL()
-            if (!nextUrl.protocol.equals("https", ignoreCase = true)) {
-                throw GradleException("Refusing non-HTTPS redirect for sherpa-onnx AAR: $nextUrl")
-            }
-            currentUrl = nextUrl
-            continue
-        }
-        conn = c
-        break
-    }
 
-    val activeConn = conn ?: throw GradleException("Too many redirects downloading $downloadUrl")
-    try {
-        val code = activeConn.responseCode
-        if (code !in 200..299) {
-            throw GradleException("Failed to download sherpa-onnx AAR ($downloadUrl): HTTP $code")
-        }
-        val digest = MessageDigest.getInstance("SHA-256")
-        activeConn.inputStream.use { input ->
-            tmpFile.outputStream().use { output ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val read = input.read(buf)
-                    if (read <= 0) break
-                    output.write(buf, 0, read)
-                    digest.update(buf, 0, read)
-                }
-                output.flush()
-            }
-        }
-        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-        if (tmpFile.length() != expectedSize || !actualSha.equals(expectedSha256, ignoreCase = true)) {
-            tmpFile.delete()
+        if (offlineMode.get()) {
             throw GradleException(
-                "Checksum/size mismatch for sherpa-onnx AAR: expected size=$expectedSize sha256=$expectedSha256, " +
-                    "got size=${tmpFile.length()} sha256=$actualSha"
+                "Offline mode enabled, but cached sherpa-onnx AAR is missing or unverified at ${targetAar.absolutePath}. " +
+                    "Run without --offline once to download and verify it."
             )
         }
-        Files.move(tmpFile.toPath(), aarFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        stampFile.writeText(actualSha, Charsets.UTF_8)
-        return aarFile
-    } finally {
-        activeConn.disconnect()
+
+        val cacheDir = targetAar.parentFile
+        cacheDir.mkdirs()
+        val tmpPath = Files.createTempFile(cacheDir.toPath(), "${targetAar.name}.", ".part")
+        val tmpFile = tmpPath.toFile()
+
+        try {
+            var currentUrl = URI(downloadUrl.get()).toURL()
+            var conn: HttpURLConnection? = null
+            for (hop in 0..8) {
+                val c = (currentUrl.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 20_000
+                    readTimeout = 60_000
+                    instanceFollowRedirects = false
+                }
+                val code = c.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = c.getHeaderField("Location")
+                    c.disconnect()
+                    if (loc.isNullOrBlank()) {
+                        throw GradleException("Redirect HTTP $code without Location header for $currentUrl")
+                    }
+                    val nextUrl = currentUrl.toURI().resolve(loc).toURL()
+                    if (!nextUrl.protocol.equals("https", ignoreCase = true)) {
+                        throw GradleException("Refusing non-HTTPS redirect for sherpa-onnx AAR: $nextUrl")
+                    }
+                    currentUrl = nextUrl
+                    continue
+                }
+                conn = c
+                break
+            }
+
+            val activeConn = conn ?: throw GradleException("Too many redirects downloading ${downloadUrl.get()}")
+            try {
+                val code = activeConn.responseCode
+                if (code !in 200..299) {
+                    throw GradleException("Failed to download sherpa-onnx AAR (${downloadUrl.get()}): HTTP $code")
+                }
+                val digest = MessageDigest.getInstance("SHA-256")
+                activeConn.inputStream.use { input ->
+                    tmpFile.outputStream().use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            digest.update(buf, 0, read)
+                        }
+                        output.flush()
+                    }
+                }
+                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                val actualSize = tmpFile.length()
+                if (actualSize != size || !actualSha.equals(sha256, ignoreCase = true)) {
+                    throw GradleException(
+                        "Checksum/size mismatch for sherpa-onnx AAR: expected size=$size sha256=$sha256, " +
+                            "got size=$actualSize sha256=$actualSha"
+                    )
+                }
+                Files.move(tmpPath, targetAar.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                targetStamp.writeText(actualSha, Charsets.UTF_8)
+            } finally {
+                activeConn.disconnect()
+            }
+        } finally {
+            Files.deleteIfExists(tmpPath)
+        }
     }
 }
 
-val sherpaOnnxAarFile = ensureVerifiedSherpaOnnxAar()
+val sherpaOnnxVersion = "2.0.3"
+val sherpaOnnxAarName = "sherpa-onnx-static-link-onnxruntime-$sherpaOnnxVersion.aar"
+val sherpaOnnxCacheDir = File(gradle.gradleUserHomeDir, "caches/tingeai-aar/sherpa-onnx-$sherpaOnnxVersion")
+
+val ensureSherpaOnnxAar = tasks.register<EnsureVerifiedSherpaOnnxAarTask>("ensureSherpaOnnxAar") {
+    group = "build setup"
+    description = "Downloads and verifies the cached sherpa-onnx AAR if missing or unverified."
+    version.set(sherpaOnnxVersion)
+    expectedSize.set(39999115L)
+    expectedSha256.set("7744a3a8f08f017d59c2d8ed8d9b700345561f5abe9f4e06dc6eaef3a0b977b4")
+    downloadUrl.set(
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/v$sherpaOnnxVersion/$sherpaOnnxAarName"
+    )
+    offlineMode.set(gradle.startParameter.isOffline)
+    aarFile.set(File(sherpaOnnxCacheDir, sherpaOnnxAarName))
+    stampFile.set(File(sherpaOnnxCacheDir, "sherpa-onnx-static-link-onnxruntime-$sherpaOnnxVersion.sha256"))
+}
 
 android {
     namespace = "uz.tingeai.argon"
@@ -171,7 +209,7 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.14.0@aar")
 
     // On-device Voice (Silero VAD + GigaAM/SenseVoice STT + CAM++ Speaker Embeddings, static-linked ORT)
-    implementation(files(sherpaOnnxAarFile))
+    implementation(files(ensureSherpaOnnxAar.flatMap { it.aarFile }))
 
     // ONNX Runtime Android for PP-OCRv5 Mobile receipt OCR
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")

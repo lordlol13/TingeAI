@@ -46,14 +46,19 @@ if grep -rn -E "$XSS_SINK_REGEX" ui/*.js >/dev/null 2>&1; then
 fi
 
 echo "==> [7/7] Checking static invariants (I-01..I-12) and config sync..."
-for binding in \
-    bindings/kotlin/uniffi/argon_core/argon_core.kt \
-    android/app/src/main/java/uniffi/argon_core/argon_core.kt; do
-    if [[ -f "$binding" ]] && grep -E "Invest|SavingsGoal|scanBill" "$binding" >/dev/null 2>&1; then
-        echo "FAIL [F0.6]: Experimental symbols leaked into $binding" >&2
-        exit 1
-    fi
-done
+if [[ -f bindings/kotlin/uniffi/argon_core/argon_core.kt ]]; then
+    echo "FAIL [Bindings Hygiene]: Duplicate UniFFI binding found at bindings/kotlin/uniffi/argon_core/argon_core.kt (canonical path is android/app/src/main/java/uniffi/argon_core/argon_core.kt)" >&2
+    exit 1
+fi
+BINDING_FILE="android/app/src/main/java/uniffi/argon_core/argon_core.kt"
+if [[ ! -f "$BINDING_FILE" ]]; then
+    echo "FAIL [F0.6]: Missing canonical UniFFI binding $BINDING_FILE" >&2
+    exit 1
+fi
+if grep -E "Invest|SavingsGoal|scanBill" "$BINDING_FILE" >/dev/null 2>&1; then
+    echo "FAIL [F0.6]: Experimental symbols leaked into $BINDING_FILE" >&2
+    exit 1
+fi
 if grep -rn "RecurringAuto" crates/ >/dev/null 2>&1; then
     echo "FAIL [I-01/F0.12]: RecurringAuto found in crates/" >&2
     exit 1
