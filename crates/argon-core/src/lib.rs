@@ -890,7 +890,7 @@ impl ArgonCore {
     }
 
     /// Анализ входящего/расшаренного сообщения (SMS, Telegram, WhatsApp — только как источник данных)
-    /// через Qwen3-1.7B с маскированием номеров карт/балансов и обязательным ручным подтверждением (`TxOrigin::Notification`).
+    /// через Qwen3-1.7B с маскированием номеров карт/балансов и обязательным ручным подтверждением (`TxOrigin::ChatSuggestion`).
     pub fn analyze_message_with_llm_ru(
         &self,
         source_card_id: String,

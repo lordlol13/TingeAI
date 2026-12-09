@@ -186,34 +186,60 @@ pub fn create_pending_tx_direct(
     })
 }
 
-pub fn get_pending_tx(conn: &Connection, pending_tx_id: &str) -> Result<PendingTransaction, CoreError> {
+macro_rules! pending_tx_select_cols {
+    () => {
+        "id, source_origin, source_card_id, recipient_contact_id,
+         recipient_display, recipient_token, amount_tiyin, currency,
+         requires_biometric, payload_hash, status, created_at, expires_at"
+    };
+}
+
+fn row_to_pending_tx(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingTransaction> {
+    Ok(PendingTransaction {
+        id: r.get(0)?,
+        source_origin: r.get(1)?,
+        source_card_id: r.get(2)?,
+        recipient_contact_id: r.get(3)?,
+        recipient_display: r.get(4)?,
+        recipient_token: r.get(5)?,
+        amount_tiyin: r.get(6)?,
+        currency: r.get(7)?,
+        requires_biometric: r.get::<_, i32>(8)? != 0,
+        payload_hash: r.get(9)?,
+        status: r.get(10)?,
+        created_at: r.get(11)?,
+        expires_at: r.get(12)?,
+    })
+}
+
+fn query_pending_tx_by_id(
+    conn: &Connection,
+    pending_tx_id: &str,
+) -> Result<PendingTransaction, CoreError> {
     conn.query_row(
-        "SELECT id, source_origin, source_card_id, recipient_contact_id,
-                recipient_display, recipient_token, amount_tiyin, currency,
-                requires_biometric, payload_hash, status, created_at, expires_at
-         FROM pending_transactions WHERE id = ?1",
+        concat!(
+            "SELECT ",
+            pending_tx_select_cols!(),
+            " FROM pending_transactions WHERE id = ?1"
+        ),
         params![pending_tx_id],
-        |r| {
-            Ok(PendingTransaction {
-                id: r.get(0)?,
-                source_origin: r.get(1)?,
-                source_card_id: r.get(2)?,
-                recipient_contact_id: r.get(3)?,
-                recipient_display: r.get(4)?,
-                recipient_token: r.get(5)?,
-                amount_tiyin: r.get(6)?,
-                currency: r.get(7)?,
-                requires_biometric: r.get::<_, i32>(8)? != 0,
-                payload_hash: r.get(9)?,
-                status: r.get(10)?,
-                created_at: r.get(11)?,
-                expires_at: r.get(12)?,
-            })
-        },
+        row_to_pending_tx,
     )
     .map_err(|_| CoreError::PendingTxNotFound {
         tx_id: pending_tx_id.to_string(),
     })
+}
+
+fn effective_handoff_created_ms(created_at: i64, handoff_ms: i64) -> i64 {
+    if handoff_ms > 0 {
+        handoff_ms
+    } else {
+        created_at.saturating_mul(1000)
+    }
+}
+
+pub fn get_pending_tx(conn: &Connection, pending_tx_id: &str) -> Result<PendingTransaction, CoreError> {
+    query_pending_tx_by_id(conn, pending_tx_id)
 }
 
 /// Регистрирует публичный ключ подтверждения ECDSA P-256 (DER SPKI или SEC1) в `app_meta` (Q5 / F4.8).
@@ -325,34 +351,7 @@ fn verify_pending_tx_for_confirmation(
     auth_proof: AuthProof,
     now_ts: i64,
 ) -> Result<AuthCheckOutcome, CoreError> {
-    let row = tx
-        .query_row(
-            "SELECT id, source_origin, source_card_id, recipient_contact_id,
-                    recipient_display, recipient_token, amount_tiyin, currency,
-                    requires_biometric, payload_hash, status, created_at, expires_at
-             FROM pending_transactions WHERE id = ?1",
-            params![pending_tx_id],
-            |r| {
-                Ok(PendingTransaction {
-                    id: r.get(0)?,
-                    source_origin: r.get(1)?,
-                    source_card_id: r.get(2)?,
-                    recipient_contact_id: r.get(3)?,
-                    recipient_display: r.get(4)?,
-                    recipient_token: r.get(5)?,
-                    amount_tiyin: r.get(6)?,
-                    currency: r.get(7)?,
-                    requires_biometric: r.get::<_, i32>(8)? != 0,
-                    payload_hash: r.get(9)?,
-                    status: r.get(10)?,
-                    created_at: r.get(11)?,
-                    expires_at: r.get(12)?,
-                })
-            },
-        )
-        .map_err(|_| CoreError::PendingTxNotFound {
-            tx_id: pending_tx_id.to_string(),
-        })?;
+    let row = query_pending_tx_by_id(tx, pending_tx_id)?;
 
     if row.status != "AWAITING_CONFIRMATION" {
         return Err(CoreError::PendingTxInvalidStatus {
@@ -668,7 +667,7 @@ fn record_confirmed_outflow_in_tx(
 }
 
 /// Финализирует/продлевает дату следующего платежа для активных регулярных счетов с данным токеном.
-fn clamped_naive_date(year: i32, month: u32, desired_day: u32) -> NaiveDate {
+pub(crate) fn clamped_naive_date(year: i32, month: u32, desired_day: u32) -> NaiveDate {
     for day in (1..=desired_day.min(31)).rev() {
         if let Some(d) = NaiveDate::from_ymd_opt(year, month, day) {
             return d;
@@ -838,38 +837,16 @@ pub fn update_handoff_target_bank(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (row, handoff_created_at_ms): (PendingTransaction, i64) = tx
         .query_row(
-            "SELECT id, source_origin, source_card_id, recipient_contact_id,
-                    recipient_display, recipient_token, amount_tiyin, currency,
-                    requires_biometric, payload_hash, status, created_at, expires_at,
-                    handoff_created_at_ms
-             FROM pending_transactions WHERE id = ?1",
+            concat!(
+                "SELECT ",
+                pending_tx_select_cols!(),
+                ", handoff_created_at_ms FROM pending_transactions WHERE id = ?1"
+            ),
             params![pending_tx_id],
             |r| {
-                let created_at: i64 = r.get(11)?;
-                let handoff_ms: i64 = r.get(13)?;
-                let effective_ms = if handoff_ms > 0 {
-                    handoff_ms
-                } else {
-                    created_at.saturating_mul(1000)
-                };
-                Ok((
-                    PendingTransaction {
-                        id: r.get(0)?,
-                        source_origin: r.get(1)?,
-                        source_card_id: r.get(2)?,
-                        recipient_contact_id: r.get(3)?,
-                        recipient_display: r.get(4)?,
-                        recipient_token: r.get(5)?,
-                        amount_tiyin: r.get(6)?,
-                        currency: r.get(7)?,
-                        requires_biometric: r.get::<_, i32>(8)? != 0,
-                        payload_hash: r.get(9)?,
-                        status: r.get(10)?,
-                        created_at,
-                        expires_at: r.get(12)?,
-                    },
-                    effective_ms,
-                ))
+                let row = row_to_pending_tx(r)?;
+                let effective_ms = effective_handoff_created_ms(row.created_at, r.get(13)?);
+                Ok((row, effective_ms))
             },
         )
         .map_err(|_| CoreError::PendingTxNotFound {
@@ -934,41 +911,17 @@ pub fn reconcile_incoming_notification(
     }
 
     let candidates: Vec<(PendingTransaction, String, i64)> = {
-        let mut stmt = tx.prepare(
-            "SELECT id, source_origin, source_card_id, recipient_contact_id,
-                    recipient_display, recipient_token, amount_tiyin, currency,
-                    requires_biometric, payload_hash, status, created_at, expires_at,
-                    target_bank, handoff_created_at_ms
+        let mut stmt = tx.prepare(concat!(
+            "SELECT ",
+            pending_tx_select_cols!(),
+            ", target_bank, handoff_created_at_ms
              FROM pending_transactions
-             WHERE status = 'PENDING_HANDOFF' AND amount_tiyin = ?1",
-        )?;
+             WHERE status = 'PENDING_HANDOFF' AND amount_tiyin = ?1"
+        ))?;
         let rows = stmt.query_map(params![target_amount_tiyin], |r| {
-            let created_at: i64 = r.get(11)?;
-            let handoff_ms: i64 = r.get(14)?;
-            let effective_created_ms = if handoff_ms > 0 {
-                handoff_ms
-            } else {
-                created_at.saturating_mul(1000)
-            };
-            Ok((
-                PendingTransaction {
-                    id: r.get(0)?,
-                    source_origin: r.get(1)?,
-                    source_card_id: r.get(2)?,
-                    recipient_contact_id: r.get(3)?,
-                    recipient_display: r.get(4)?,
-                    recipient_token: r.get(5)?,
-                    amount_tiyin: r.get(6)?,
-                    currency: r.get(7)?,
-                    requires_biometric: r.get::<_, i32>(8)? != 0,
-                    payload_hash: r.get(9)?,
-                    status: r.get(10)?,
-                    created_at,
-                    expires_at: r.get(12)?,
-                },
-                r.get::<_, String>(13)?,
-                effective_created_ms,
-            ))
+            let row = row_to_pending_tx(r)?;
+            let effective_created_ms = effective_handoff_created_ms(row.created_at, r.get(14)?);
+            Ok((row, r.get::<_, String>(13)?, effective_created_ms))
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };

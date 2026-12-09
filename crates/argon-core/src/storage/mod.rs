@@ -37,6 +37,8 @@ const ENSURE_V1_INDEXES_SQL: &str = "
 const ENSURE_SMART_HANDOFF_V1_SQL: &str = "
     CREATE INDEX IF NOT EXISTS idx_pending_tx_status_created
         ON pending_transactions(status, handoff_created_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_pending_tx_status_amount
+        ON pending_transactions(status, amount_tiyin);
     CREATE TABLE IF NOT EXISTS reconciled_notifications (
         raw_hash TEXT PRIMARY KEY,
         bank TEXT NOT NULL,
@@ -70,12 +72,13 @@ fn ensure_v1_smart_handoff_schema(conn: &Connection) -> Result<(), CoreError> {
         )?;
     }
 
-    let has_reconcile_idx: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_reconciled_notifications_pending_tx')",
+    let has_handoff_indexes: bool = conn.query_row(
+        "SELECT (SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_reconciled_notifications_pending_tx'))
+                AND (SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_pending_tx_status_amount'))",
         [],
         |r| r.get::<_, i64>(0).map(|v| v != 0),
     )?;
-    if !has_reconcile_idx {
+    if !has_handoff_indexes {
         conn.execute_batch(ENSURE_SMART_HANDOFF_V1_SQL)?;
     }
     Ok(())

@@ -115,6 +115,9 @@ CREATE INDEX IF NOT EXISTS idx_pending_tx_status
 CREATE INDEX IF NOT EXISTS idx_pending_tx_status_created
     ON pending_transactions(status, handoff_created_at_ms);
 
+CREATE INDEX IF NOT EXISTS idx_pending_tx_status_amount
+    ON pending_transactions(status, amount_tiyin);
+
 CREATE INDEX IF NOT EXISTS idx_pending_tx_source_card
     ON pending_transactions(source_card_id);
 

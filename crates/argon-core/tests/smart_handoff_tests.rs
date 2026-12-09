@@ -129,6 +129,35 @@ fn test_existing_v1_db_migrates_cleanly_without_breaking_user_version() {
     {
         let storage = EncryptedStorage::open(&db_str, key).unwrap();
         assert_eq!(storage.user_version().unwrap(), 1);
+        let has_composite_idx: bool = storage
+            .conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_pending_tx_status_amount')",
+                [],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .unwrap();
+        assert!(has_composite_idx);
+
+        // Simulate a DB that already has idx_reconciled_notifications_pending_tx but predates idx_pending_tx_status_amount
+        storage
+            .conn()
+            .execute_batch("DROP INDEX IF EXISTS idx_pending_tx_status_amount;")
+            .unwrap();
+    }
+
+    {
+        let storage = EncryptedStorage::open(&db_str, key).unwrap();
+        assert_eq!(storage.user_version().unwrap(), 1);
+        let has_composite_idx: bool = storage
+            .conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_pending_tx_status_amount')",
+                [],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .unwrap();
+        assert!(has_composite_idx);
     }
 
     let core = new_test_core_at(&db_str);

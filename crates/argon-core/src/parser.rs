@@ -6,6 +6,7 @@ use crate::types::IngestOutcome;
 use regex::Regex;
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -36,7 +37,10 @@ pub fn extract_all_uzs_amounts_as_tiyin(raw_text: &str) -> Vec<i64> {
     });
 
     let mut results = Vec::new();
-    let lower = raw_text.to_lowercase().replace('ё', "е");
+    let mut lower = raw_text.to_lowercase();
+    if lower.contains('ё') {
+        lower = lower.replace('ё', "е");
+    }
 
     // 1. Числовые записи с возможными множителями (тыс / тыщ / к / k / ming / млн / миллион / лям / м / m / mln)
     for cap in num_re.captures_iter(&lower) {
@@ -80,16 +84,38 @@ pub fn extract_all_uzs_amounts_as_tiyin(raw_text: &str) -> Vec<i64> {
     results
 }
 
+fn normalize_uzbek_apostrophes(text_lower: &str) -> Cow<'_, str> {
+    if !text_lower.contains(['\'', '‘', '’', '`']) {
+        return Cow::Borrowed(text_lower);
+    }
+    let mut out = String::with_capacity(text_lower.len());
+    let mut rest = text_lower;
+    while !rest.is_empty() {
+        if let Some(after) = rest
+            .strip_prefix("o'n")
+            .or_else(|| rest.strip_prefix("o‘n"))
+            .or_else(|| rest.strip_prefix("o’n"))
+        {
+            out.push_str("uz_ten");
+            rest = after;
+        } else {
+            let mut chars = rest.chars();
+            if let Some(ch) = chars.next() {
+                if !matches!(ch, '\'' | '‘' | '’' | '`') {
+                    out.push(ch);
+                }
+                rest = chars.as_str();
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn parse_russian_word_amounts_to_tiyin(text_lower: &str) -> Vec<i64> {
-    let normalized = text_lower
-        .replace("o'n", "uz_ten")
-        .replace("o‘n", "uz_ten")
-        .replace("o’n", "uz_ten")
-        .replace(['\'', '‘', '’', '`'], "");
-    let tokens: Vec<&str> = normalized
+    let normalized = normalize_uzbek_apostrophes(text_lower);
+    let tokens = normalized
         .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|s| !s.is_empty())
-        .collect();
+        .filter(|s| !s.is_empty());
 
     let mut found = Vec::new();
     let mut current_group: f64 = 0.0;

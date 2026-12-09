@@ -30,6 +30,7 @@ dependencies = [
  "chrono",
  "hex",
  "llama-cpp-2",
+ "log",
  "p256",
  "regex",
  "rusqlite",

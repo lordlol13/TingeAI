@@ -8,7 +8,8 @@ use crate::error::CoreError;
 #[cfg(feature = "experimental")]
 use crate::investments::{propose_investment_deposit, resolve_investment_product};
 use crate::llm::{
-    extract_monetary_candidates_ru, has_prompt_injection_ru, validate_any_llm_output_ru,
+    extract_monetary_candidates_ru, has_prompt_injection_ru, normalize_homoglyphs_ru,
+    validate_any_llm_output_ru,
 };
 use crate::parser::verify_amount_in_text;
 #[cfg(feature = "experimental")]
@@ -19,6 +20,7 @@ use crate::types::{
 };
 use crate::voice_pipeline::strip_wake_word_ru;
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 
 fn find_matching_recurring_bill(
     conn: &Connection,
@@ -42,7 +44,6 @@ fn find_matching_recurring_bill(
     }
     None
 }
-use serde::{Deserialize, Serialize};
 
 /// Строгая GBNF-грамматика (текстовая схема) для валидации структуры JSON при разборе русских финансовых команд.
 pub fn gbnf_ru_intent_grammar() -> &'static str {
@@ -69,11 +70,6 @@ pub struct Tier1LlmJsonOutput {
     pub kind: String,
     pub target: String,
     pub amount_tiyin: i64,
-}
-
-/// Абстрактный трейт для внешнего обработчика текста (нативный LLM-рантайм в Rust не подключён).
-pub trait LocalLlmBackend: Send + Sync {
-    fn infer_structured_intent_ru(&self, raw_command_ru: &str) -> Result<String, CoreError>;
 }
 
 /// Проверяет JSON-ответ от локальной LLM (Tier 1) и обязательно сверяет сумму
@@ -362,20 +358,7 @@ fn normalize_mixed_cyrillic_words(input: &str) -> String {
             let has_cyr = word.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
             let has_lat = word.chars().any(|c| c.is_ascii_alphabetic());
             if has_cyr && has_lat {
-                word.chars()
-                    .map(|c| match c {
-                        'a' => 'а',
-                        'e' => 'е',
-                        'o' => 'о',
-                        'p' => 'р',
-                        'c' => 'с',
-                        'x' => 'х',
-                        'y' => 'у',
-                        'k' => 'к',
-                        'm' => 'м',
-                        _ => c,
-                    })
-                    .collect::<String>()
+                normalize_homoglyphs_ru(word)
             } else {
                 word.to_string()
             }

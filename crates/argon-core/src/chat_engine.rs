@@ -1,9 +1,9 @@
 use crate::chat_templates::{format_bill_due_soon_ru, format_spend_anomaly_ru};
 use crate::config::EngineLimitsConfig;
 use crate::error::CoreError;
-use crate::tx_pipeline::create_pending_tx_direct;
+use crate::tx_pipeline::{clamped_naive_date, create_pending_tx_direct};
 use crate::types::{ChatActionOutcome, ChatCardAction, ChatItem, RecurringBill, TxOrigin};
-use chrono::{Datelike, FixedOffset, NaiveDate, TimeZone, Utc};
+use chrono::{Datelike, FixedOffset, TimeZone, Utc};
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -32,13 +32,13 @@ pub fn compute_next_due_at(
     let month = now_local.month();
     let target_day = due_day_of_month as u32;
 
-    let this_month_date = clamped_date(year, month, target_day);
+    let this_month_date = clamped_naive_date(year, month, target_day);
     let chosen_date = if this_month_date >= now_local.date_naive() {
         this_month_date
     } else if month == 12 {
-        clamped_date(year + 1, 1, target_day)
+        clamped_naive_date(year + 1, 1, target_day)
     } else {
-        clamped_date(year, month + 1, target_day)
+        clamped_naive_date(year, month + 1, target_day)
     };
 
     let local_dt = chosen_date
@@ -48,15 +48,6 @@ pub fn compute_next_due_at(
             reason: format!("Некорректная дата платежа: {chosen_date}"),
         })?;
     Ok(local_dt.timestamp())
-}
-
-fn clamped_date(year: i32, month: u32, desired_day: u32) -> NaiveDate {
-    for day in (1..=desired_day.min(31)).rev() {
-        if let Some(d) = NaiveDate::from_ymd_opt(year, month, day) {
-            return d;
-        }
-    }
-    NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(NaiveDate::MIN)
 }
 
 #[allow(clippy::too_many_arguments)]

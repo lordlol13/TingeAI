@@ -126,6 +126,9 @@ impl KvCacheTelemetryTracker {
 
 /// Удаляет случайные теги `<think>...</think>` или одиночные `<think>` / `</think>` в non-thinking режиме.
 pub fn strip_stray_think_tags(raw: &str) -> String {
+    if !raw.contains("<think>") && !raw.contains("</think>") {
+        return raw.trim().to_string();
+    }
     let mut s = raw.to_string();
     while let Some(start) = s.find("<think>") {
         if let Some(rel_end) = s[start + 7..].find("</think>") {
@@ -135,7 +138,11 @@ pub fn strip_stray_think_tags(raw: &str) -> String {
             s.replace_range(start..start + 7, "");
         }
     }
-    s.replace("</think>", "").trim().to_string()
+    if s.contains("</think>") {
+        s.replace("</think>", "").trim().to_string()
+    } else {
+        s.trim().to_string()
+    }
 }
 
 /// Текущий резидентный объём памяти процесса (RSS в байтах) для телеметрии и профилирования.
@@ -587,7 +594,8 @@ mod native_impl {
                 kv_fallback_rate: self.telemetry.kv_fallback_rate(),
             };
 
-            eprintln!(
+            log::info!(
+                target: "argon_core::llm",
                 "{}",
                 self.telemetry.format_structured_log(
                     "tool_call",
@@ -612,20 +620,9 @@ mod native_impl {
             })
         }
 
-        fn rewarm_prefix_kv(&mut self) {
-            let _ = self.inner.ctx.clear_kv_cache_seq(None, None, None);
-            self.prefix_cached = decode_tokens_chunked(
-                &mut self.inner.ctx,
-                &mut self.batch,
-                &self.prefix_tokens,
-                0,
-                false,
-            )
-            .is_ok();
-        }
-
         /// Универсальный одиночный инференс (для `rephrase_chat_item_ru` или кастомной грамматики).
-        /// После вызова немедленно восстанавливает KV-кэш системного префикса, чтобы следующий tool-call не терял prefill.
+        /// Сбрасывает `prefix_cached = false`, чтобы `ensure_prefix_cached()` лениво пересчитал KV-префикс
+        /// только при следующем вызове `infer_tool_call()`.
         pub fn infer_standalone(
             &mut self,
             prompt_text: &str,
@@ -647,26 +644,19 @@ mod native_impl {
                 .tokenize(chat_prompt.as_bytes(), false, true);
 
             if prompt_tokens.len() + 8 >= self.n_ctx as usize {
-                self.rewarm_prefix_kv();
                 return Err(CoreError::CommandNotUnderstood {
                     reason: "Промпт превышает допустимый размер контекста модели".to_string(),
                 });
             }
 
             let prompt_start = Instant::now();
-            let last_logits_idx = match decode_tokens_chunked(
+            let last_logits_idx = decode_tokens_chunked(
                 &mut self.inner.ctx,
                 &mut self.batch,
                 &prompt_tokens,
                 0,
                 true,
-            ) {
-                Ok(idx) => idx,
-                Err(e) => {
-                    self.rewarm_prefix_kv();
-                    return Err(e);
-                }
-            };
+            )?;
             let prompt_ms = prompt_start.elapsed().as_millis() as u32;
 
             let max_tokens = max_tokens_override
@@ -675,20 +665,16 @@ mod native_impl {
                 .max(8);
 
             let gen_start = Instant::now();
-            let sample_res = self.sample_loop(
+            let (raw_text, generated_tokens) = self.sample_loop(
                 prompt_tokens.len() as i32,
                 last_logits_idx,
                 grammar_opt.filter(|g| !g.trim().is_empty()),
                 max_tokens,
                 self.temperature_default,
-            );
+            )?;
             let gen_ms = gen_start.elapsed().as_millis() as u32;
             let total_ms = total_start.elapsed().as_millis() as u32;
             let rss_bytes = current_rss_bytes();
-
-            self.rewarm_prefix_kv();
-
-            let (raw_text, generated_tokens) = sample_res?;
             let raw_text = strip_stray_think_tags(&raw_text);
             let prompt_tok_count = prompt_tokens.len() as u32;
 
@@ -701,7 +687,8 @@ mod native_impl {
             self.last_stats.last_rss_bytes = rss_bytes;
             self.telemetry.apply_to_stats(&mut self.last_stats);
 
-            eprintln!(
+            log::info!(
+                target: "argon_core::llm",
                 "{}",
                 self.telemetry.format_structured_log(
                     "standalone",

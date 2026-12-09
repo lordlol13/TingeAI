@@ -13,9 +13,15 @@ name = "argon_core"
 default = ["llm"]
 llm = ["dep:llama-cpp-2"]
 experimental = []
+uniffi-cli = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+required-features = ["uniffi-cli"]
 
 [dependencies]
-uniffi = { version = "0.33", features = ["cli"] }
+uniffi = "0.33"
+log = "0.4"
 rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 serde = { version = "1.0", features = ["derive"] }

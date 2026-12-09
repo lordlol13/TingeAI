@@ -7,10 +7,11 @@
 
 pub mod backend;
 
-use crate::parser::{extract_all_uzs_amounts_as_tiyin, verify_amount_in_text};
+use crate::parser::extract_all_uzs_amounts_as_tiyin;
 use crate::types::ParsedCommandIntent;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 pub const PROMPT_V2_VERSION: &str = "v2.0-ru";
@@ -36,7 +37,7 @@ pub fn system_prompt_qwen3_ru() -> &'static str {
     include_str!("prompt_qwen3_ru.txt")
 }
 
-fn normalize_homoglyphs_ru(input: &str) -> String {
+pub(crate) fn normalize_homoglyphs_ru(input: &str) -> String {
     input
         .chars()
         .map(|c| match c {
@@ -48,6 +49,7 @@ fn normalize_homoglyphs_ru(input: &str) -> String {
             'x' => 'х',
             'y' => 'у',
             'k' => 'к',
+            'm' => 'м',
             _ => c,
         })
         .collect()
@@ -108,37 +110,47 @@ pub fn extract_monetary_candidates_ru(raw_text: &str) -> Vec<i64> {
         Regex::new(r"\b(?:0?[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])\b").unwrap()
     });
 
-    let mut sanitized = raw_text.to_string();
+    let mut sanitized: Cow<'_, str> = Cow::Borrowed(raw_text);
     for re in patterns {
-        sanitized = re.replace_all(&sanitized, " ").into_owned();
+        if let Cow::Owned(replaced) = re.replace_all(&sanitized, " ") {
+            sanitized = Cow::Owned(replaced);
+        }
     }
-    if short_date_re.is_match(&sanitized) {
-        let src = sanitized.clone();
-        sanitized = short_date_re
-            .replace_all(&src, |caps: &regex::Captures<'_>| {
-                let m = caps.get(0).unwrap();
-                let tail = src[m.end()..].trim_start().to_lowercase();
-                let is_amount_unit = [
-                    "тыс", "тыщ", "млн", "миллион", "лям", "сум", "uzs", "ming", "минг", "mln",
-                    "million", "som", "so'm", "сўм",
-                ]
-                .iter()
-                .any(|u| tail.starts_with(u))
-                    || tail == "к"
-                    || tail.starts_with("к ")
-                    || tail == "k"
-                    || tail.starts_with("k ")
-                    || tail == "м"
-                    || tail.starts_with("м ")
-                    || tail == "m"
-                    || tail.starts_with("m ");
-                if is_amount_unit {
-                    m.as_str().to_string()
-                } else {
-                    " ".to_string()
-                }
-            })
-            .into_owned();
+    let mut short_matches = short_date_re.find_iter(&sanitized).peekable();
+    if short_matches.peek().is_some() {
+        let mut out = String::with_capacity(sanitized.len());
+        let mut last = 0;
+        for m in short_matches {
+            out.push_str(&sanitized[last..m.start()]);
+            let tail_prefix: String = sanitized[m.end()..]
+                .trim_start()
+                .chars()
+                .take(10)
+                .flat_map(char::to_lowercase)
+                .collect();
+            let is_amount_unit = [
+                "тыс", "тыщ", "млн", "миллион", "лям", "сум", "uzs", "ming", "минг", "mln",
+                "million", "som", "so'm", "сўм",
+            ]
+            .iter()
+            .any(|u| tail_prefix.starts_with(u))
+                || tail_prefix == "к"
+                || tail_prefix.starts_with("к ")
+                || tail_prefix == "k"
+                || tail_prefix.starts_with("k ")
+                || tail_prefix == "м"
+                || tail_prefix.starts_with("м ")
+                || tail_prefix == "m"
+                || tail_prefix.starts_with("m ");
+            if is_amount_unit {
+                out.push_str(m.as_str());
+            } else {
+                out.push(' ');
+            }
+            last = m.end();
+        }
+        out.push_str(&sanitized[last..]);
+        sanitized = Cow::Owned(out);
     }
     extract_all_uzs_amounts_as_tiyin(&sanitized)
 }
@@ -436,8 +448,7 @@ fn verify_tool_amount_span(
         );
     }
     let amount_tiyin = span_amounts[0];
-    if text_amounts[0] != amount_tiyin || verify_amount_in_text(amount_tiyin, raw_user_text).is_err()
-    {
+    if amount_tiyin <= 0 || text_amounts[0] != amount_tiyin {
         return Err(
             "Сумма не совпала с текстом команды. Повторите сумму цифрами.".to_string(),
         );
@@ -517,7 +528,10 @@ pub fn validate_tier1_intent_v2_ru(
                 );
             }
             let amount_tiyin = span_amounts[0];
-            if verify_amount_in_text(amount_tiyin, raw_user_text).is_err() {
+            if amount_tiyin <= 0
+                || (all_text_amounts[0] != amount_tiyin
+                    && !extract_monetary_candidates_ru(raw_user_text).contains(&amount_tiyin))
+            {
                 return Err(
                     "Не удалось проверить сумму перевода. Повторите сумму цифрами.".to_string(),
                 );
