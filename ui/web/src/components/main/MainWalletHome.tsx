@@ -2,19 +2,25 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  Bell,
+  Camera,
   Check,
   ChevronLeft,
   ChevronRight,
   Cpu,
   Download,
+  FlaskConical,
   HardDrive,
   KeyRound,
+  Mic,
   Plus,
   QrCode,
   RotateCcw,
+  ScanText,
   Search,
   ShieldCheck,
   SlidersHorizontal,
+  Trash2,
   Volume2,
   VolumeX,
   Wifi,
@@ -22,14 +28,36 @@ import {
 import type { DevicePlatform } from '../DockedCardScene3D';
 import {
   type ArgonAiStatus,
+  type ArgonModelSelfTestItem,
+  type ArgonNativeScanResult,
   type ArgonRecurringBill,
+  type ArgonSpeakerStatus,
+  type ArgonSystemPermissions,
+  type ArgonWalletState,
   cancelAiModelDownloadApi,
+  deleteModelApi,
+  deleteSpeakerProfileApi,
+  enrollSpeakerSampleApi,
   fetchAiStatusApi,
+  fetchSpeakerStatusApi,
+  fetchSystemPermissionsApi,
+  finishSpeakerEnrollApi,
   loadAiModelApi,
+  openAutostartSettingsApi,
+  openBatterySettingsApi,
+  openNotificationAccessApi,
+  recordScannedReceiptApi,
   saveCloudAiConfigApi,
+  setCaptureAllAppsApi,
   startAiModelDownloadApi,
+  startModelBundleDownloadApi,
+  startNativeOcrScanApi,
+  startNativeQrScanApi,
+  testModelsApi,
+  testNotificationIngestApi,
   tiyinToUzs,
   unloadAiModelApi,
+  verifySpeakerVoiceApi,
 } from '../../api/argonClient';
 import {
   formatUzs,
@@ -57,6 +85,8 @@ export interface MainWalletHomeProps {
   onOpenTransactions: (focusSearch?: boolean) => void;
   onOpenTransfer: (prefill?: { amountDigits: string; note: string }) => void;
   onOpenChatWithPrompt: (promptKey: 'daycare' | 'goals' | 'spending') => void;
+  onOpenChatWithCommand?: (command: string) => void;
+  onWalletStateSync?: (state: ArgonWalletState) => void;
   onTopUpCard: (cardId: string, amountUzs: number) => Promise<void>;
   onChangeRailMode?: (mode: 'DEMO' | 'SMART_HANDOFF') => Promise<void>;
   onOpenAddCard: () => void;
@@ -82,6 +112,8 @@ export function MainWalletHome({
   onOpenTransactions,
   onOpenTransfer,
   onOpenChatWithPrompt,
+  onOpenChatWithCommand,
+  onWalletStateSync,
   onTopUpCard,
   onChangeRailMode,
   onOpenAddCard,
@@ -109,6 +141,10 @@ export function MainWalletHome({
   const [topUpBusy, setTopUpBusy] = useState(false);
   const [topUpError, setTopUpError] = useState<string | null>(null);
   const [qrScannedDone, setQrScannedDone] = useState(false);
+  const [qrScanBusy, setQrScanBusy] = useState(false);
+  const [qrScanError, setQrScanError] = useState<string | null>(null);
+  const [qrScanResult, setQrScanResult] = useState<ArgonNativeScanResult | null>(null);
+  const [qrRecordNotice, setQrRecordNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (closeSubViewNonce > 0) {
@@ -128,6 +164,15 @@ export function MainWalletHome({
   const [cloudBaseUrlInput, setCloudBaseUrlInput] = useState('https://coarena.ai/api/v1');
   const [cloudModelInput, setCloudModelInput] = useState('gemini-3-8-flash');
   const [cloudSavedNotice, setCloudSavedNotice] = useState<string | null>(null);
+  const [modelTestResults, setModelTestResults] = useState<ArgonModelSelfTestItem[] | null>(null);
+  const [modelTestBusy, setModelTestBusy] = useState(false);
+  const [sysPerms, setSysPerms] = useState<ArgonSystemPermissions | null>(null);
+  const [notifNotice, setNotifNotice] = useState<string | null>(null);
+  const [notifBusy, setNotifBusy] = useState(false);
+  const [speakerStatus, setSpeakerStatus] = useState<ArgonSpeakerStatus | null>(null);
+  const [speakerNotice, setSpeakerNotice] = useState<string | null>(null);
+  const [speakerSamplesCollected, setSpeakerSamplesCollected] = useState(0);
+  const [speakerBusy, setSpeakerBusy] = useState(false);
 
   useEffect(() => {
     if (subView !== 'settings') return;
@@ -136,11 +181,26 @@ export function MainWalletHome({
       .then((next) => {
         if (cancelled) return;
         setAiStatus(next);
+        if (next.download_state === 'error' && next.download_error) {
+          setAiActionError(next.download_error);
+        }
         setCloudBaseUrlInput(next.cloud_base_url || 'https://coarena.ai/api/v1');
         setCloudModelInput(next.cloud_model || 'gemini-3-8-flash');
         if (next.available_models.length > 0 && !next.available_models.some((m) => m.id === selectedModelId)) {
           setSelectedModelId(next.recommended_model_id ?? next.available_models[0].id);
         }
+      })
+      .catch(() => {});
+
+    fetchSystemPermissionsApi()
+      .then((perms) => {
+        if (!cancelled) setSysPerms(perms);
+      })
+      .catch(() => {});
+
+    fetchSpeakerStatusApi()
+      .then((sp) => {
+        if (!cancelled) setSpeakerStatus(sp);
       })
       .catch(() => {});
 
@@ -152,6 +212,8 @@ export function MainWalletHome({
           setAiStatus(parsed);
           if (parsed.download_state === 'error' && parsed.download_error) {
             setAiActionError(parsed.download_error);
+          } else if (parsed.download_state === 'ready' || parsed.download_state === 'downloading') {
+            setAiActionError(null);
           }
         } catch {
           // Ignore malformed progress events
@@ -165,7 +227,7 @@ export function MainWalletHome({
         window.__tiyinNativeAiEvent = undefined;
       }
     };
-  }, [subView, selectedModelId]);
+  }, [subView]);
 
   // Coin-gold delta pill flash + transient live transaction delta (+500 000 UZS / −500 000 UZS)
   const [deltaFlashKey, setDeltaFlashKey] = useState(0);
@@ -642,6 +704,69 @@ export function MainWalletHome({
     }, 620);
   };
 
+  const handleLaunchCameraScan = async (mode: 'qr' | 'ocr') => {
+    if (qrScanBusy) return;
+    setQrScanBusy(true);
+    setQrScanError(null);
+    setQrRecordNotice(null);
+    setQrScanResult(null);
+    try {
+      const res =
+        mode === 'ocr'
+          ? await startNativeOcrScanApi(activeCard.id)
+          : await startNativeQrScanApi(activeCard.id);
+      if (res.cancelled) {
+        return;
+      }
+      if (!res.ok) {
+        setQrScanError(res.error ?? 'Не удалось распознать QR или чек');
+        return;
+      }
+      setQrScannedDone(true);
+      setQrScanResult(res);
+    } catch (err) {
+      setQrScanError(err instanceof Error ? err.message : 'Ошибка сканирования');
+    } finally {
+      setQrScanBusy(false);
+    }
+  };
+
+  const handleRecordScannedReceipt = async () => {
+    if (!qrScanResult || qrScanBusy) return;
+    setQrScanBusy(true);
+    setQrScanError(null);
+    try {
+      const res = await recordScannedReceiptApi({
+        source_card_id: activeCard.id,
+        merchant: qrScanResult.merchant || qrScanResult.provider_hint || 'Чек QR/OCR',
+        amount_tiyin: qrScanResult.amount_tiyin ?? 0,
+        raw_text: qrScanResult.raw_text || qrScanResult.raw_qr || '',
+      });
+      onWalletStateSync?.(res.state);
+      setQrRecordNotice(res.summary_ru);
+    } catch (err) {
+      setQrScanError(err instanceof Error ? err.message : 'Не удалось сохранить чек');
+    } finally {
+      setQrScanBusy(false);
+    }
+  };
+
+  const handlePayScannedQr = () => {
+    if (!qrScanResult) return;
+    const amtUzs =
+      qrScanResult.amount_tiyin && qrScanResult.amount_tiyin > 0
+        ? String(tiyinToUzs(qrScanResult.amount_tiyin))
+        : '';
+    const note =
+      qrScanResult.merchant ||
+      qrScanResult.provider_hint ||
+      qrScanResult.raw_qr ||
+      'Оплата по QR';
+    setSubView(null);
+    setQrScannedDone(false);
+    onOpenTransfer({ amountDigits: amtUzs, note });
+  };
+
   return (
     <div
       data-testid="main-wallet-home"
@@ -932,6 +1057,9 @@ export function MainWalletHome({
                 aria-label="Оплата по QR"
                 onClick={() => {
                   setQrScannedDone(false);
+                  setQrScanResult(null);
+                  setQrScanError(null);
+                  setQrRecordNotice(null);
                   setSubView('qr');
                 }}
                 className="flex h-[42px] w-[42px] items-center justify-center rounded-full bg-white text-[#111114] shadow-sm transition-transform duration-150 hover:scale-[1.05] active:scale-95 cursor-pointer"
@@ -1280,9 +1408,11 @@ export function MainWalletHome({
             )}
 
             {qrScannedDone ? (
-              <div className="spring-check-pop flex flex-col items-center gap-2 text-[#10B981]">
+              <div className="spring-check-pop flex flex-col items-center gap-2 px-4 text-center text-[#10B981]">
                 <Check className="h-11 w-11" strokeWidth={2.5} />
-                <span className="text-[13px] font-medium text-white">QR распознан · Korzinka</span>
+                <span className="text-[13px] font-medium text-white">
+                  {qrScanResult?.summary_ru ?? 'QR распознан · Korzinka'}
+                </span>
               </div>
             ) : (
               <QrCode className="h-24 w-24 text-white/85" strokeWidth={1.35} />
@@ -1290,20 +1420,109 @@ export function MainWalletHome({
           </div>
 
           <p className="mt-6 text-[15px] font-semibold tracking-[-0.015em] text-[#111114]">
-            Наведите камеру на QR-код
+            {qrScanResult ? 'Результат сканирования' : 'Наведите камеру на QR-код или чек'}
           </p>
           <p className="mt-1 text-center text-[13px] text-[#71717A]">
-            Поддерживаются Uzum, Payme, Click и HUMO QR
+            Поддерживаются Soliq.uz, Uzum, Payme, Click, HUMO QR и бумажные чеки (PP-OCRv5)
           </p>
 
-          <button
-            type="button"
-            data-testid="qr-simulate-scan-btn"
-            onClick={handleSimulatedQrPay}
-            className="mt-8 h-[48px] w-full max-w-[290px] rounded-full bg-[#111114] text-[14px] font-medium text-white transition-transform hover:bg-zinc-800 active:scale-[0.98] cursor-pointer"
-          >
-            Имитировать скан
-          </button>
+          {qrScanResult && (
+            <div className="mt-4 w-full max-w-[320px] rounded-[18px] bg-white p-3.5 ring-1 ring-[#EAEAEF] text-left">
+              <div className="flex items-center justify-between gap-2">
+                <span className="rounded-full bg-[#ECFDF5] px-2.5 py-0.5 text-[11px] font-semibold text-[#059669]">
+                  {qrScanResult.qr_type ?? 'QR'}
+                </span>
+                {qrScanResult.amount_tiyin ? (
+                  <span className="text-[14px] font-semibold text-[#111114] tabular-nums">
+                    {formatUzs(tiyinToUzs(qrScanResult.amount_tiyin))}
+                  </span>
+                ) : null}
+              </div>
+              {qrScanResult.merchant && (
+                <p className="mt-2 text-[13.5px] font-semibold text-[#111114]">
+                  {qrScanResult.merchant}
+                </p>
+              )}
+              {qrScanResult.raw_text && (
+                <p className="mt-1 max-h-[68px] overflow-y-auto text-[11.5px] text-[#52525B] break-words">
+                  {qrScanResult.raw_text}
+                </p>
+              )}
+              <div className="mt-3 flex flex-wrap gap-2">
+                {qrScanResult.amount_tiyin && qrScanResult.amount_tiyin > 0 ? (
+                  <button
+                    type="button"
+                    disabled={qrScanBusy}
+                    onClick={() => void handleRecordScannedReceipt()}
+                    className="h-[34px] rounded-full bg-[#111114] px-3.5 text-[12px] font-medium text-white cursor-pointer"
+                  >
+                    Записать расход
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={handlePayScannedQr}
+                  className="h-[34px] rounded-full bg-[#F4F4F6] px-3.5 text-[12px] font-medium text-[#111114] cursor-pointer"
+                >
+                  Перевести
+                </button>
+                {onOpenChatWithCommand && (qrScanResult.raw_text || qrScanResult.raw_qr) ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const txt = qrScanResult.raw_text || qrScanResult.raw_qr || '';
+                      setSubView(null);
+                      onOpenChatWithCommand(txt);
+                    }}
+                    className="h-[34px] rounded-full bg-[#F4F4F6] px-3.5 text-[12px] font-medium text-[#111114] cursor-pointer"
+                  >
+                    В ИИ-чат
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          )}
+
+          {qrRecordNotice && (
+            <p className="mt-3 text-[12.5px] font-medium text-[#059669]">{qrRecordNotice}</p>
+          )}
+          {qrScanError && (
+            <p className="mt-3 text-center text-[12.5px] font-medium text-[#DC2626]">{qrScanError}</p>
+          )}
+
+          {isNativeAndroid ? (
+            <div className="mt-6 flex w-full max-w-[300px] flex-col gap-2.5">
+              <button
+                type="button"
+                disabled={qrScanBusy}
+                data-testid="qr-camera-scan-btn"
+                onClick={() => void handleLaunchCameraScan('qr')}
+                className="inline-flex h-[48px] w-full items-center justify-center gap-2 rounded-full bg-[#111114] text-[14px] font-medium text-white transition-transform hover:bg-zinc-800 active:scale-[0.98] disabled:opacity-50 cursor-pointer"
+              >
+                <Camera className="h-4 w-4" />
+                <span>{qrScanBusy ? 'Сканирование…' : 'Сканировать QR (Камера)'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={qrScanBusy}
+                data-testid="qr-ocr-scan-btn"
+                onClick={() => void handleLaunchCameraScan('ocr')}
+                className="inline-flex h-[44px] w-full items-center justify-center gap-2 rounded-full bg-white text-[13.5px] font-medium text-[#111114] ring-1 ring-[#EAEAEF] transition-transform active:scale-[0.98] disabled:opacity-50 cursor-pointer"
+              >
+                <ScanText className="h-4 w-4" />
+                <span>Скан чека / Галерея (OCR)</span>
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              data-testid="qr-simulate-scan-btn"
+              onClick={handleSimulatedQrPay}
+              className="mt-8 h-[48px] w-full max-w-[290px] rounded-full bg-[#111114] text-[14px] font-medium text-white transition-transform hover:bg-zinc-800 active:scale-[0.98] cursor-pointer"
+            >
+              Имитировать скан
+            </button>
+          )}
         </div>
       </div>
 
@@ -1495,222 +1714,767 @@ export function MainWalletHome({
               </div>
             </div>
 
-            {/* 2. On-Device AI (Qwen3.5 via LocalModelManager) */}
+            {/* 2. On-Device AI & All Local Models Hub */}
+            {(() => {
+              const visibleAiError =
+                aiActionError ||
+                (aiStatus?.download_state === 'error' ? aiStatus.download_error : null) ||
+                (aiStatus?.llm_status === 'failed' ? aiStatus.llm_error : null);
+              const isBusyDownloading =
+                aiStatus?.download_state === 'downloading' ||
+                aiStatus?.download_state === 'verifying' ||
+                aiStatus?.download_state === 'extracting';
+              const allCatalog = aiStatus?.all_models ?? [];
+              const otherModels = allCatalog.filter((m) => m.kind && m.kind !== 'LLM');
+              const installedCount = allCatalog.filter((m) => m.downloaded).length;
+              const downloadPct =
+                aiStatus && aiStatus.total_bytes > 0
+                  ? Math.min(100, Math.round((aiStatus.downloaded_bytes / aiStatus.total_bytes) * 100))
+                  : 0;
+              const speedMbPerSec =
+                aiStatus?.download_speed_bps && aiStatus.download_speed_bps > 0
+                  ? `${(aiStatus.download_speed_bps / 1_048_576).toFixed(1)} МБ/с`
+                  : '';
+
+              return (
+                <div
+                  data-testid="settings-ondevice-ai"
+                  className="rounded-[18px] bg-white p-3.5 ring-1 ring-[#EAEAEF]"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Cpu className="h-4 w-4 text-[#111114] shrink-0" />
+                      <div>
+                        <p className="text-[14px] font-semibold text-[#111114]">
+                          Центр моделей ИИ (Офлайн)
+                        </p>
+                        <p className="text-[11.5px] text-[#71717A]">
+                          {aiStatus?.llm_status === 'ready'
+                            ? `LLM активна: ${aiStatus.loaded_model_id ?? 'Qwen3.5'}`
+                            : aiStatus?.llm_status === 'loading'
+                              ? 'Загрузка LLM в память…'
+                              : `Установлено модулей: ${installedCount}${allCatalog.length ? ` / ${allCatalog.length}` : ''}`}
+                        </p>
+                      </div>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
+                        aiStatus?.llm_status === 'ready'
+                          ? 'bg-[#ECFDF5] text-[#059669]'
+                          : 'bg-[#F4F4F6] text-[#52525B]'
+                      }`}
+                    >
+                      {aiStatus?.llm_status === 'ready' ? 'Активна' : 'Офлайн'}
+                    </span>
+                  </div>
+
+                  {aiStatus && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#52525B]">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[#F4F4F6] px-2.5 py-1">
+                        <Wifi className="h-3 w-3" />
+                        {aiStatus.network_state === 'UNMETERED'
+                          ? 'Wi-Fi'
+                          : aiStatus.network_state === 'METERED'
+                            ? 'Мобильная сеть'
+                            : aiStatus.network_state === 'OFFLINE'
+                              ? 'Нет сети'
+                              : 'Сеть'}
+                      </span>
+                      {aiStatus.is_native_android && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[#F4F4F6] px-2.5 py-1 tabular-nums">
+                          <HardDrive className="h-3 w-3" />
+                          {(aiStatus.storage_available_bytes / 1_073_741_824).toFixed(1)} ГБ своб.
+                        </span>
+                      )}
+                      {aiStatus.is_native_android && (
+                        <>
+                          <span
+                            className={`rounded-full px-2 py-0.5 font-medium ${
+                              aiStatus.stt_ready ? 'bg-[#ECFDF5] text-[#059669]' : 'bg-[#F4F4F6]'
+                            }`}
+                          >
+                            STT {aiStatus.stt_ready ? '✓' : aiStatus.stt_installed ? '•' : '—'}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 font-medium ${
+                              aiStatus.vad_installed ? 'bg-[#ECFDF5] text-[#059669]' : 'bg-[#F4F4F6]'
+                            }`}
+                          >
+                            VAD {aiStatus.vad_installed ? '✓' : '—'}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 font-medium ${
+                              aiStatus.speaker_onnx_ready
+                                ? 'bg-[#ECFDF5] text-[#059669]'
+                                : 'bg-[#F4F4F6]'
+                            }`}
+                          >
+                            Голос {aiStatus.speaker_onnx_ready ? '✓' : aiStatus.speaker_onnx_installed ? '•' : '—'}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 font-medium ${
+                              aiStatus.ocr_ready ? 'bg-[#ECFDF5] text-[#059669]' : 'bg-[#F4F4F6]'
+                            }`}
+                          >
+                            OCR {aiStatus.ocr_ready ? '✓' : aiStatus.ocr_installed ? '•' : '—'}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {aiStatus?.is_native_android ? (
+                    <div className="mt-3 space-y-3">
+                      {aiStatus.network_state === 'METERED' && (
+                        <label className="flex items-center gap-2 text-[11.5px] text-[#52525B] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={allowMeteredDownload}
+                            onChange={(e) => setAllowMeteredDownload(e.target.checked)}
+                            className="rounded border-[#D4D4D8]"
+                          />
+                          <span>Разрешить загрузку по мобильной сети (без Wi-Fi)</span>
+                        </label>
+                      )}
+
+                      {isBusyDownloading && (
+                        <div className="space-y-1 rounded-[12px] bg-[#F8F8FA] p-2.5 ring-1 ring-[#EAEAEF]">
+                          <div className="flex items-center justify-between text-[11px] font-medium text-[#111114]">
+                            <span>
+                              {aiStatus.queue_total && aiStatus.queue_total > 1
+                                ? `Модель ${aiStatus.queue_index ?? 1}/${aiStatus.queue_total}: `
+                                : ''}
+                              {aiStatus.download_model_id ?? ''}
+                            </span>
+                            <span className="tabular-nums">
+                              {aiStatus.download_state === 'verifying'
+                                ? 'SHA-256'
+                                : aiStatus.download_state === 'extracting'
+                                  ? 'Распаковка'
+                                  : `${downloadPct}%`}
+                            </span>
+                          </div>
+                          <div className="h-2 w-full overflow-hidden rounded-full bg-[#EAEAEF]">
+                            <div
+                              className="h-full rounded-full bg-[#111114] transition-all duration-200"
+                              style={{
+                                width: `${
+                                  aiStatus.download_state === 'verifying' ||
+                                  aiStatus.download_state === 'extracting'
+                                    ? 100
+                                    : downloadPct
+                                }%`,
+                              }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] text-[#71717A] tabular-nums">
+                            <span>
+                              {aiStatus.download_state === 'verifying'
+                                ? 'Проверка SHA-256 контрольной суммы…'
+                                : aiStatus.download_state === 'extracting'
+                                  ? 'Распаковка архива модели…'
+                                  : `${Math.round(aiStatus.downloaded_bytes / 1_048_576)} / ${Math.round(aiStatus.total_bytes / 1_048_576)} МБ`}
+                            </span>
+                            {speedMbPerSec ? <span>{speedMbPerSec}</span> : null}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Primary Batch & Diagnostic Actions */}
+                      <div className="flex flex-wrap gap-2">
+                        {isBusyDownloading ? (
+                          <button
+                            type="button"
+                            onClick={() => void cancelAiModelDownloadApi().then(setAiStatus).catch(() => {})}
+                            className="h-[36px] rounded-full bg-[#FEF2F2] px-3.5 text-[12px] font-medium text-[#DC2626] cursor-pointer"
+                          >
+                            Отменить установку
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={aiActionBusy}
+                            data-testid="ai-install-all-btn"
+                            onClick={() => {
+                              setAiActionError(null);
+                              setAiActionBusy(true);
+                              void startModelBundleDownloadApi(allowMeteredDownload)
+                                .then(setAiStatus)
+                                .catch((e) =>
+                                  setAiActionError(e instanceof Error ? e.message : 'Ошибка установки пакета'),
+                                )
+                                .finally(() => setAiActionBusy(false));
+                            }}
+                            className="inline-flex h-[36px] items-center gap-1.5 rounded-full bg-[#111114] px-3.5 text-[12px] font-medium text-white disabled:opacity-50 cursor-pointer"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>Установить все модели</span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={modelTestBusy}
+                          data-testid="ai-test-all-btn"
+                          onClick={() => {
+                            setModelTestBusy(true);
+                            setAiActionError(null);
+                            void testModelsApi('ALL')
+                              .then((res) => {
+                                setModelTestResults(res.results);
+                                setAiStatus(res.ai_status);
+                              })
+                              .catch((e) =>
+                                setAiActionError(e instanceof Error ? e.message : 'Ошибка проверки моделей'),
+                              )
+                              .finally(() => setModelTestBusy(false));
+                          }}
+                          className="inline-flex h-[36px] items-center gap-1.5 rounded-full bg-[#F4F4F6] px-3.5 text-[12px] font-medium text-[#111114] disabled:opacity-50 cursor-pointer"
+                        >
+                          <FlaskConical className="h-3.5 w-3.5" />
+                          <span>{modelTestBusy ? 'Тестирование…' : 'Проверить все'}</span>
+                        </button>
+                      </div>
+
+                      {/* LLM Selection + Download/Load */}
+                      <div className="rounded-[12px] bg-[#F8F8FA] p-2.5 ring-1 ring-[#EAEAEF] space-y-2">
+                        <p className="text-[11.5px] font-semibold text-[#111114]">
+                          Языковая модель (LLM)
+                        </p>
+                        {aiStatus.available_models.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {aiStatus.available_models.map((m) => {
+                              const isSel = m.id === selectedModelId;
+                              const sizeMb = Math.round(m.size_bytes / 1_048_576);
+                              const shortTitle = m.id.includes('0.8b')
+                                ? 'Qwen3.5 0.8B'
+                                : m.id.includes('2b')
+                                  ? 'Qwen3.5 2B'
+                                  : m.id.includes('1.7b')
+                                    ? 'Qwen3 1.7B'
+                                    : m.id;
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() => setSelectedModelId(m.id)}
+                                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                                    isSel
+                                      ? 'bg-[#111114] text-white'
+                                      : 'bg-white text-[#52525B] ring-1 ring-[#EAEAEF] hover:text-[#111114]'
+                                  }`}
+                                >
+                                  {shortTitle} · {sizeMb} МБ{m.downloaded ? ' ✓' : ''}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            disabled={aiActionBusy || isBusyDownloading}
+                            data-testid="ai-download-btn"
+                            onClick={() => {
+                              setAiActionError(null);
+                              setAiActionBusy(true);
+                              void startAiModelDownloadApi({
+                                model_id: selectedModelId,
+                                allow_metered: allowMeteredDownload,
+                              })
+                                .then(setAiStatus)
+                                .catch((e) =>
+                                  setAiActionError(e instanceof Error ? e.message : 'Ошибка загрузки'),
+                                )
+                                .finally(() => setAiActionBusy(false));
+                            }}
+                            className="h-[32px] rounded-full bg-[#111114] px-3 text-[11.5px] font-medium text-white disabled:opacity-50 cursor-pointer"
+                          >
+                            {aiStatus.available_models.some((m) => m.id === selectedModelId && m.downloaded)
+                              ? 'Проверить файл'
+                              : 'Скачать выбранную LLM'}
+                          </button>
+
+                          {aiStatus.llm_status === 'ready' ? (
+                            <button
+                              type="button"
+                              disabled={aiActionBusy}
+                              onClick={() => {
+                                setAiActionBusy(true);
+                                void unloadAiModelApi()
+                                  .then(setAiStatus)
+                                  .catch(() => {})
+                                  .finally(() => setAiActionBusy(false));
+                              }}
+                              className="h-[32px] rounded-full bg-white px-3 text-[11.5px] font-medium text-[#111114] ring-1 ring-[#EAEAEF] cursor-pointer"
+                            >
+                              Выгрузить RAM
+                            </button>
+                          ) : aiStatus.available_models.some((m) => m.id === selectedModelId && m.downloaded) ? (
+                            <button
+                              type="button"
+                              disabled={aiActionBusy}
+                              onClick={() => {
+                                setAiActionError(null);
+                                setAiActionBusy(true);
+                                void loadAiModelApi({ model_id: selectedModelId, kind: 'LLM' })
+                                  .then(setAiStatus)
+                                  .catch((e) =>
+                                    setAiActionError(e instanceof Error ? e.message : 'Ошибка запуска LLM'),
+                                  )
+                                  .finally(() => setAiActionBusy(false));
+                              }}
+                              className="h-[32px] rounded-full bg-white px-3 text-[11.5px] font-medium text-[#111114] ring-1 ring-[#EAEAEF] cursor-pointer"
+                            >
+                              Загрузить в RAM
+                            </button>
+                          ) : null}
+
+                          {aiStatus.available_models.some((m) => m.id === selectedModelId && m.downloaded) && (
+                            <button
+                              type="button"
+                              disabled={aiActionBusy}
+                              aria-label="Удалить LLM"
+                              onClick={() => {
+                                setAiActionBusy(true);
+                                void deleteModelApi(selectedModelId)
+                                  .then(setAiStatus)
+                                  .catch(() => {})
+                                  .finally(() => setAiActionBusy(false));
+                              }}
+                              className="inline-flex h-[32px] items-center justify-center rounded-full bg-white px-2.5 text-[#DC2626] ring-1 ring-[#EAEAEF] cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Speech / VAD / Speaker / OCR Catalog List */}
+                      {otherModels.length > 0 && (
+                        <div className="space-y-1.5">
+                          <p className="text-[11.5px] font-semibold text-[#111114]">
+                            Речь, голос и зрение (ONNX)
+                          </p>
+                          <div className="divide-y divide-[#F1F1F4] rounded-[12px] bg-[#F8F8FA] px-2.5 ring-1 ring-[#EAEAEF]">
+                            {otherModels.map((m) => {
+                              const sizeLabel =
+                                m.size_bytes >= 1_048_576
+                                  ? `${(m.size_bytes / 1_048_576).toFixed(1)} МБ`
+                                  : `${Math.round(m.size_bytes / 1024)} КБ`;
+                              const kindLabel =
+                                m.kind === 'STT'
+                                  ? 'Речь STT'
+                                  : m.kind === 'VAD'
+                                    ? 'Детектор речи'
+                                    : m.kind === 'SPEAKER_EMBEDDING'
+                                      ? 'Голос CAM++'
+                                      : m.kind === 'OCR_DET'
+                                        ? 'Чек OCR Det'
+                                        : m.kind === 'OCR_REC'
+                                          ? 'Чек OCR Cyrillic'
+                                          : m.kind;
+                              return (
+                                <div key={m.id} className="flex items-center justify-between gap-2 py-2">
+                                  <div className="min-w-0 flex-1">
+                                    <p className="truncate text-[11.5px] font-medium text-[#111114]">
+                                      {kindLabel} · {sizeLabel}
+                                    </p>
+                                    <p className="truncate text-[10.5px] text-[#71717A]">
+                                      {m.id} {m.loaded ? '· Активна' : m.downloaded ? '· Скачана' : '· Не скачана'}
+                                    </p>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    {!m.downloaded ? (
+                                      <button
+                                        type="button"
+                                        disabled={aiActionBusy || isBusyDownloading}
+                                        onClick={() => {
+                                          setAiActionError(null);
+                                          setAiActionBusy(true);
+                                          void startAiModelDownloadApi({
+                                            model_id: m.id,
+                                            allow_metered: allowMeteredDownload,
+                                          })
+                                            .then(setAiStatus)
+                                            .catch((e) =>
+                                              setAiActionError(e instanceof Error ? e.message : 'Ошибка загрузки'),
+                                            )
+                                            .finally(() => setAiActionBusy(false));
+                                        }}
+                                        className="h-[28px] rounded-full bg-[#111114] px-2.5 text-[10.5px] font-medium text-white disabled:opacity-50 cursor-pointer"
+                                      >
+                                        Скачать
+                                      </button>
+                                    ) : (
+                                      <>
+                                        {!m.loaded && (
+                                          <button
+                                            type="button"
+                                            disabled={aiActionBusy}
+                                            onClick={() => {
+                                              setAiActionError(null);
+                                              setAiActionBusy(true);
+                                              void loadAiModelApi({ model_id: m.id, kind: m.kind })
+                                                .then(setAiStatus)
+                                                .catch((e) =>
+                                                  setAiActionError(
+                                                    e instanceof Error ? e.message : 'Ошибка активации',
+                                                  ),
+                                                )
+                                                .finally(() => setAiActionBusy(false));
+                                            }}
+                                            className="h-[28px] rounded-full bg-white px-2.5 text-[10.5px] font-medium text-[#111114] ring-1 ring-[#EAEAEF] cursor-pointer"
+                                          >
+                                            Вкл
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          disabled={aiActionBusy}
+                                          aria-label={`Удалить ${m.id}`}
+                                          onClick={() => {
+                                            setAiActionBusy(true);
+                                            void deleteModelApi(m.id)
+                                              .then(setAiStatus)
+                                              .catch(() => {})
+                                              .finally(() => setAiActionBusy(false));
+                                          }}
+                                          className="inline-flex h-[28px] w-[28px] items-center justify-center rounded-full bg-white text-[#DC2626] ring-1 ring-[#EAEAEF] cursor-pointer"
+                                        >
+                                          <Trash2 className="h-3 w-3" />
+                                        </button>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {modelTestResults && modelTestResults.length > 0 && (
+                        <div className="rounded-[12px] bg-[#F8F8FA] p-2.5 ring-1 ring-[#EAEAEF] space-y-1">
+                          <p className="text-[11px] font-semibold text-[#111114]">
+                            Результаты диагностики:
+                          </p>
+                          {modelTestResults.map((r) => (
+                            <div key={r.kind} className="flex items-start justify-between gap-2 text-[11px]">
+                              <span className={r.ok ? 'text-[#059669] font-medium' : 'text-[#DC2626] font-medium'}>
+                                {r.ok ? '✓' : '✕'} {r.kind}: {r.details}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="mt-2 text-[11.5px] text-[#71717A]">
+                      Загрузка GGUF/ONNX-весов на устройство доступна в Android APK; на десктопе используйте облачный API ниже.
+                    </p>
+                  )}
+
+                  {visibleAiError && (
+                    <div className="mt-2.5 rounded-[12px] bg-[#FEF2F2] p-2.5 ring-1 ring-[#FECACA]">
+                      <p className="text-[11.5px] font-medium text-[#DC2626]">{visibleAiError}</p>
+                      {aiStatus?.is_native_android && aiStatus.network_state === 'METERED' && !allowMeteredDownload && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAllowMeteredDownload(true);
+                            setAiActionError(null);
+                            setAiActionBusy(true);
+                            void startModelBundleDownloadApi(true)
+                              .then(setAiStatus)
+                              .catch((e) =>
+                                setAiActionError(e instanceof Error ? e.message : 'Ошибка загрузки'),
+                              )
+                              .finally(() => setAiActionBusy(false));
+                          }}
+                          className="mt-1.5 h-[28px] rounded-full bg-[#DC2626] px-3 text-[11px] font-medium text-white cursor-pointer"
+                        >
+                          Разрешить и скачать по мобильной сети
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* 2b. SMS & Push Notifications Capture Across All Apps */}
             <div
-              data-testid="settings-ondevice-ai"
-              className="rounded-[18px] bg-white p-3.5 ring-1 ring-[#EAEAEF]"
+              data-testid="settings-notifications-capture"
+              className="rounded-[18px] bg-white p-3.5 ring-1 ring-[#EAEAEF] space-y-2.5"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <Cpu className="h-4 w-4 text-[#111114] shrink-0" />
+                  <Bell className="h-4 w-4 text-[#111114] shrink-0" />
                   <div>
                     <p className="text-[14px] font-semibold text-[#111114]">
-                      Офлайн-ИИ на устройстве
+                      SMS и пуши из всех приложений
                     </p>
                     <p className="text-[11.5px] text-[#71717A]">
-                      {aiStatus?.llm_status === 'ready'
-                        ? `Готова: ${aiStatus.loaded_model_id ?? 'Qwen3.5'}`
-                        : aiStatus?.llm_status === 'loading'
-                          ? 'Загрузка в память…'
-                          : aiStatus?.llm_status === 'failed'
-                            ? `Ошибка: ${aiStatus.llm_error ?? 'сбой'}`
-                            : 'Локальная модель Qwen3.5 не загружена'}
+                      Банки, SMS, Telegram/WhatsApp-боты · без READ_SMS
                     </p>
                   </div>
                 </div>
                 <span
                   className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
-                    aiStatus?.llm_status === 'ready'
+                    sysPerms?.notification_access_granted
+                      ? 'bg-[#ECFDF5] text-[#059669]'
+                      : 'bg-[#FEF3C7] text-[#B45309]'
+                  }`}
+                >
+                  {sysPerms?.notification_access_granted ? 'Доступ есть' : 'Нужен доступ'}
+                </span>
+              </div>
+
+              {sysPerms && (
+                <>
+                  <div className="flex flex-wrap gap-1.5 text-[11px]">
+                    <span
+                      className={`rounded-full px-2.5 py-1 ${
+                        sysPerms.battery_optimization_ignored
+                          ? 'bg-[#ECFDF5] text-[#059669]'
+                          : 'bg-[#F4F4F6] text-[#52525B]'
+                      }`}
+                    >
+                      Фон: {sysPerms.battery_optimization_ignored ? 'Без ограничений ✓' : 'Ограничен'}
+                    </span>
+                    <span className="rounded-full bg-[#F4F4F6] px-2.5 py-1 text-[#52525B]">
+                      Устройство: {sysPerms.oem_vendor}
+                    </span>
+                  </div>
+
+                  {sysPerms.is_native_android && (
+                    <>
+                      <label className="flex items-center justify-between gap-2 rounded-[12px] bg-[#F8F8FA] px-3 py-2 text-[12px] text-[#111114] ring-1 ring-[#EAEAEF] cursor-pointer">
+                        <span>Захватывать фин-уведомления из всех приложений</span>
+                        <input
+                          type="checkbox"
+                          checked={sysPerms.capture_all_apps}
+                          onChange={(e) => {
+                            const nextVal = e.target.checked;
+                            void setCaptureAllAppsApi(nextVal)
+                              .then((res) => setSysPerms(res.permissions))
+                              .catch(() => {});
+                          }}
+                          className="rounded border-[#D4D4D8]"
+                        />
+                      </label>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void openNotificationAccessApi()
+                              .then((res) => setSysPerms(res.permissions))
+                              .catch(() => {})
+                          }
+                          className="h-[32px] rounded-full bg-[#111114] px-3 text-[11.5px] font-medium text-white cursor-pointer"
+                        >
+                          Доступ к уведомлениям
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void openBatterySettingsApi()
+                              .then((res) => setSysPerms(res.permissions))
+                              .catch(() => {})
+                          }
+                          className="h-[32px] rounded-full bg-[#F4F4F6] px-3 text-[11.5px] font-medium text-[#111114] cursor-pointer"
+                        >
+                          Батарея
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void openAutostartSettingsApi()
+                              .then((res) => setSysPerms(res.permissions))
+                              .catch(() => {})
+                          }
+                          className="h-[32px] rounded-full bg-[#F4F4F6] px-3 text-[11.5px] font-medium text-[#111114] cursor-pointer"
+                        >
+                          Автозапуск OEM
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={notifBusy}
+                      data-testid="notif-test-ingest-btn"
+                      onClick={() => {
+                        setNotifBusy(true);
+                        setNotifNotice(null);
+                        void testNotificationIngestApi()
+                          .then((res) => {
+                            setSysPerms(res.permissions);
+                            onWalletStateSync?.(res.state);
+                            setNotifNotice(res.summary_ru);
+                          })
+                          .catch((e) =>
+                            setNotifNotice(e instanceof Error ? e.message : 'Ошибка теста SMS'),
+                          )
+                          .finally(() => setNotifBusy(false));
+                      }}
+                      className="h-[32px] rounded-full bg-[#F4F4F6] px-3 text-[11.5px] font-medium text-[#111114] cursor-pointer"
+                    >
+                      {notifBusy ? 'Проверка…' : 'Тест парсера SMS'}
+                    </button>
+                  </div>
+
+                  {notifNotice && (
+                    <p className="text-[11.5px] font-medium text-[#059669]">{notifNotice}</p>
+                  )}
+
+                  {sysPerms.recent_notifications.length > 0 && (
+                    <div className="space-y-1 rounded-[12px] bg-[#F8F8FA] p-2.5 ring-1 ring-[#EAEAEF]">
+                      <p className="text-[11px] font-semibold text-[#111114]">
+                        Недавние перехваченные уведомления:
+                      </p>
+                      {sysPerms.recent_notifications.slice(0, 4).map((ev) => (
+                        <div key={ev.id} className="text-[10.5px] text-[#52525B]">
+                          <span className="font-semibold text-[#111114]">{ev.title}</span> ({ev.outcome}):{' '}
+                          {ev.masked_text}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* 2c. Voice Biometrics (Speaker CAM++) */}
+            <div
+              data-testid="settings-speaker-biometrics"
+              className="rounded-[18px] bg-white p-3.5 ring-1 ring-[#EAEAEF] space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Mic className="h-4 w-4 text-[#111114] shrink-0" />
+                  <div>
+                    <p className="text-[14px] font-semibold text-[#111114]">
+                      Голос владельца (CAM++)
+                    </p>
+                    <p className="text-[11.5px] text-[#71717A]">
+                      {speakerStatus?.enrolled
+                        ? `Профиль создан (${speakerStatus.profile?.model_id ?? 'CAM++'})`
+                        : 'Голосовой слепок не записан'}
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
+                    speakerStatus?.onnx_ready
                       ? 'bg-[#ECFDF5] text-[#059669]'
                       : 'bg-[#F4F4F6] text-[#52525B]'
                   }`}
                 >
-                  {aiStatus?.llm_status === 'ready' ? 'Активна' : 'Офлайн'}
+                  {speakerStatus?.onnx_ready ? 'ONNX CAM++' : 'Базовый'}
                 </span>
               </div>
 
-              {aiStatus && (
-                <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px] text-[#52525B]">
-                  <span className="inline-flex items-center gap-1 rounded-full bg-[#F4F4F6] px-2.5 py-1">
-                    <Wifi className="h-3 w-3" />
-                    {aiStatus.network_state === 'UNMETERED'
-                      ? 'Wi-Fi'
-                      : aiStatus.network_state === 'METERED'
-                        ? 'Мобильная сеть'
-                        : aiStatus.network_state === 'OFFLINE'
-                          ? 'Нет сети'
-                          : 'Сеть'}
-                  </span>
-                  {aiStatus.is_native_android && (
-                    <span className="inline-flex items-center gap-1 rounded-full bg-[#F4F4F6] px-2.5 py-1 tabular-nums">
-                      <HardDrive className="h-3 w-3" />
-                      Свободно {(aiStatus.storage_available_bytes / 1_073_741_824).toFixed(1)} ГБ
-                      {aiStatus.storage_required_bytes > 0
-                        ? ` · нужно ${(aiStatus.storage_required_bytes / 1_073_741_824).toFixed(1)} ГБ`
-                        : ''}
-                    </span>
-                  )}
-                </div>
-              )}
+              {isNativeAndroid && (
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    disabled={speakerBusy}
+                    onClick={() => {
+                      setSpeakerBusy(true);
+                      setSpeakerNotice('Скажите любую фразу (3 сек)…');
+                      void enrollSpeakerSampleApi()
+                        .then((res) => {
+                          setSpeakerStatus(res.speaker);
+                          setSpeakerSamplesCollected(res.samples_collected);
+                          setSpeakerNotice(
+                            `Записан образец ${res.samples_collected}/${res.samples_required} (${res.is_neural_onnx ? 'ONNX' : 'эвристика'})`,
+                          );
+                        })
+                        .catch((e) =>
+                          setSpeakerNotice(e instanceof Error ? e.message : 'Ошибка записи голоса'),
+                        )
+                        .finally(() => setSpeakerBusy(false));
+                    }}
+                    className="h-[32px] rounded-full bg-[#111114] px-3 text-[11.5px] font-medium text-white disabled:opacity-50 cursor-pointer"
+                  >
+                    Записать образец ({speakerSamplesCollected}/3)
+                  </button>
 
-              {aiStatus?.is_native_android ? (
-                <div className="mt-3 space-y-2.5">
-                  {aiStatus.available_models.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {aiStatus.available_models.map((m) => {
-                        const isSel = m.id === selectedModelId;
-                        const sizeMb = Math.round(m.size_bytes / 1_048_576);
-                        const shortTitle = m.id.includes('0.8b')
-                          ? 'Qwen3.5 0.8B'
-                          : m.id.includes('2b')
-                            ? 'Qwen3.5 2B'
-                            : m.id.includes('1.7b')
-                              ? 'Qwen3 1.7B'
-                              : m.id;
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => setSelectedModelId(m.id)}
-                            className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                              isSel
-                                ? 'bg-[#111114] text-white'
-                                : 'bg-[#F4F4F6] text-[#52525B] hover:text-[#111114]'
-                            }`}
-                          >
-                            {shortTitle} · {sizeMb} МБ{m.downloaded ? ' ✓' : ''}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {(aiStatus.download_state === 'downloading' ||
-                    aiStatus.download_state === 'verifying') && (
-                    <div className="space-y-1">
-                      <div className="h-2 w-full overflow-hidden rounded-full bg-[#EAEAEF]">
-                        <div
-                          className="h-full rounded-full bg-[#111114] transition-all duration-200"
-                          style={{
-                            width: `${
-                              aiStatus.download_state === 'verifying'
-                                ? 100
-                                : aiStatus.total_bytes > 0
-                                  ? Math.min(
-                                      100,
-                                      Math.round(
-                                        (aiStatus.downloaded_bytes / aiStatus.total_bytes) * 100,
-                                      ),
-                                    )
-                                  : 0
-                            }%`,
-                          }}
-                        />
-                      </div>
-                      <p className="text-[11px] text-[#71717A] tabular-nums">
-                        {aiStatus.download_state === 'verifying'
-                          ? 'Проверка SHA-256 контрольной суммы…'
-                          : `Скачано ${Math.round(aiStatus.downloaded_bytes / 1_048_576)} / ${Math.round(aiStatus.total_bytes / 1_048_576)} МБ`}
-                      </p>
-                    </div>
-                  )}
-
-                  {aiStatus.network_state === 'METERED' &&
-                    aiStatus.download_state !== 'downloading' && (
-                      <label className="flex items-center gap-2 text-[11.5px] text-[#52525B] cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={allowMeteredDownload}
-                          onChange={(e) => setAllowMeteredDownload(e.target.checked)}
-                          className="rounded border-[#D4D4D8]"
-                        />
-                        <span>Разрешить загрузку по мобильной сети</span>
-                      </label>
-                    )}
-
-                  <div className="flex flex-wrap gap-2">
-                    {aiStatus.download_state === 'downloading' ||
-                    aiStatus.download_state === 'verifying' ? (
-                      <button
-                        type="button"
-                        onClick={() => void cancelAiModelDownloadApi().then(setAiStatus).catch(() => {})}
-                        className="h-[36px] rounded-full bg-[#FEF2F2] px-3.5 text-[12px] font-medium text-[#DC2626] cursor-pointer"
-                      >
-                        Отменить загрузку
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={aiActionBusy}
-                        data-testid="ai-download-btn"
-                        onClick={() => {
-                          setAiActionError(null);
-                          setAiActionBusy(true);
-                          void startAiModelDownloadApi({
-                            model_id: selectedModelId,
-                            allow_metered: allowMeteredDownload,
+                  {speakerSamplesCollected >= 2 && (
+                    <button
+                      type="button"
+                      disabled={speakerBusy}
+                      onClick={() => {
+                        setSpeakerBusy(true);
+                        void finishSpeakerEnrollApi()
+                          .then((res) => {
+                            setSpeakerStatus(res.speaker);
+                            setSpeakerNotice('Голосовой профиль сохранён!');
                           })
-                            .then(setAiStatus)
-                            .catch((e) =>
-                              setAiActionError(e instanceof Error ? e.message : 'Ошибка загрузки'),
-                            )
-                            .finally(() => setAiActionBusy(false));
-                        }}
-                        className="inline-flex h-[36px] items-center gap-1.5 rounded-full bg-[#111114] px-3.5 text-[12px] font-medium text-white disabled:opacity-50 cursor-pointer"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        <span>
-                          {aiStatus.available_models.some((m) => m.id === selectedModelId && m.downloaded)
-                            ? 'Проверить / Докачать'
-                            : 'Скачать Qwen3.5'}
-                        </span>
-                      </button>
-                    )}
+                          .catch((e) =>
+                            setSpeakerNotice(e instanceof Error ? e.message : 'Нужно больше образцов'),
+                          )
+                          .finally(() => setSpeakerBusy(false));
+                      }}
+                      className="h-[32px] rounded-full bg-[#ECFDF5] px-3 text-[11.5px] font-medium text-[#059669] cursor-pointer"
+                    >
+                      Сохранить профиль
+                    </button>
+                  )}
 
-                    {aiStatus.llm_status === 'ready' ? (
+                  {speakerStatus?.enrolled && (
+                    <>
                       <button
                         type="button"
-                        disabled={aiActionBusy}
+                        disabled={speakerBusy}
                         onClick={() => {
-                          setAiActionBusy(true);
-                          void unloadAiModelApi()
-                            .then(setAiStatus)
-                            .catch(() => {})
-                            .finally(() => setAiActionBusy(false));
-                        }}
-                        className="h-[36px] rounded-full bg-[#F4F4F6] px-3.5 text-[12px] font-medium text-[#111114] cursor-pointer"
-                      >
-                        Выгрузить RAM
-                      </button>
-                    ) : aiStatus.available_models.some((m) => m.downloaded) ? (
-                      <button
-                        type="button"
-                        disabled={aiActionBusy}
-                        onClick={() => {
-                          setAiActionError(null);
-                          setAiActionBusy(true);
-                          void loadAiModelApi()
-                            .then(setAiStatus)
-                            .catch((e) =>
-                              setAiActionError(e instanceof Error ? e.message : 'Ошибка запуска LLM'),
+                          setSpeakerBusy(true);
+                          setSpeakerNotice('Говорите 3 секунды для проверки…');
+                          void verifySpeakerVoiceApi()
+                            .then((res) =>
+                              setSpeakerNotice(
+                                `Результат: ${res.decision} (сходство ${(res.score * 100).toFixed(0)}%)`,
+                              ),
                             )
-                            .finally(() => setAiActionBusy(false));
+                            .catch((e) =>
+                              setSpeakerNotice(e instanceof Error ? e.message : 'Ошибка проверки голоса'),
+                            )
+                            .finally(() => setSpeakerBusy(false));
                         }}
-                        className="h-[36px] rounded-full bg-[#F4F4F6] px-3.5 text-[12px] font-medium text-[#111114] cursor-pointer"
+                        className="h-[32px] rounded-full bg-[#F4F4F6] px-3 text-[11.5px] font-medium text-[#111114] cursor-pointer"
                       >
-                        Загрузить в память
+                        Проверить голос
                       </button>
-                    ) : null}
-                  </div>
+                      <button
+                        type="button"
+                        disabled={speakerBusy}
+                        onClick={() => {
+                          setSpeakerBusy(true);
+                          void deleteSpeakerProfileApi()
+                            .then((res) => {
+                              setSpeakerStatus(res.speaker);
+                              setSpeakerSamplesCollected(0);
+                              setSpeakerNotice('Голосовой профиль удалён');
+                            })
+                            .catch(() => {})
+                            .finally(() => setSpeakerBusy(false));
+                        }}
+                        className="h-[32px] rounded-full bg-[#FEF2F2] px-3 text-[11.5px] font-medium text-[#DC2626] cursor-pointer"
+                      >
+                        Сбросить
+                      </button>
+                    </>
+                  )}
                 </div>
-              ) : (
-                <p className="mt-2 text-[11.5px] text-[#71717A]">
-                  Загрузка GGUF-весов на устройство доступна в Android APK; на десктопе используйте облачный API ниже.
-                </p>
               )}
 
-              {aiActionError && (
-                <p className="mt-2 text-[11.5px] font-medium text-[#DC2626]">{aiActionError}</p>
+              {speakerNotice && (
+                <p className="text-[11.5px] font-medium text-[#52525B]">{speakerNotice}</p>
               )}
             </div>
 

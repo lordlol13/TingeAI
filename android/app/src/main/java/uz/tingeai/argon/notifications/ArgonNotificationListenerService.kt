@@ -1,8 +1,10 @@
 package uz.tingeai.argon.notifications
 
 import android.app.Notification
+import android.content.Context
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -15,6 +17,7 @@ import uniffi.argon_core.ReconcileResult
 import uz.tingeai.argon.EngineHolder
 import uz.tingeai.argon.payments.VerifiedBankRegistry
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.Locale
 
 internal data class ParsedOutgoingDebit(
@@ -22,6 +25,70 @@ internal data class ParsedOutgoingDebit(
     val amountUzs: Long,
     val rawHash: String
 )
+
+data class CapturedNotificationRecord(
+    val id: String,
+    val sourcePackage: String,
+    val title: String,
+    val maskedText: String,
+    val outcome: String,
+    val amountTiyin: Long?,
+    val timestampSec: Long
+)
+
+object NotificationCaptureStore {
+    private const val PREFS_NOTIF = "argon_notification_prefs"
+    private const val KEY_CAPTURE_ALL_APPS = "capture_all_apps_enabled"
+    private const val MAX_RECORDS = 25
+
+    private val records = Collections.synchronizedList(ArrayList<CapturedNotificationRecord>())
+    private val recentCreditHashes = Collections.synchronizedSet(LinkedHashSet<String>())
+
+    fun isCaptureAllAppsEnabled(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_CAPTURE_ALL_APPS, true)
+    }
+
+    fun setCaptureAllAppsEnabled(context: Context, enabled: Boolean) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_CAPTURE_ALL_APPS, enabled).apply()
+    }
+
+    fun recordEvent(item: CapturedNotificationRecord) {
+        synchronized(records) {
+            records.add(0, item)
+            while (records.size > MAX_RECORDS) {
+                records.removeAt(records.lastIndex)
+            }
+        }
+    }
+
+    fun recentEvents(): List<CapturedNotificationRecord> {
+        synchronized(records) {
+            return records.toList()
+        }
+    }
+
+    internal fun markCreditSeenIfNew(rawHash: String): Boolean {
+        synchronized(recentCreditHashes) {
+            if (!recentCreditHashes.add(rawHash)) return false
+            while (recentCreditHashes.size > 100) {
+                val it = recentCreditHashes.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+            return true
+        }
+    }
+
+    @VisibleForTesting
+    internal fun clearForTest() {
+        synchronized(records) { records.clear() }
+        synchronized(recentCreditHashes) { recentCreditHashes.clear() }
+    }
+}
 
 class ArgonNotificationListenerService : NotificationListenerService() {
     companion object {
@@ -57,23 +124,92 @@ class ArgonNotificationListenerService : NotificationListenerService() {
                     "uz.uzumbank.mobile",
                     "uz.uzum.app",
                     "uz.tbcbank.mobile",
+                    "uz.avo.app",
+                    "ge.space.app.uzbekistan",
+                    "uz.paynet.flagship_mobile",
+                    "uz.ipakyulibank.mobile",
+                    "uz.ipotekabank.mobile",
+                    "uz.nbu.milliy",
+                    "uz.sqb.mobile",
+                    "uz.anorbank.app",
+                    "uz.hamkorbank.mobile",
+                    "uz.aloqabank.zoomrad",
+                    "uz.agrobank.mobile",
+                    "uz.xazna.app",
+                    "uz.asakabank.mobile",
+                    "uz.ofb.mobile",
+                    "uz.tengebank.mobile",
+                    "uz.infinbank.mobile",
+                    "uz.humans.app",
+                    "uz.oson.app",
+                    "uz.beepul.app",
                     "com.google.android.apps.messaging",
                     "com.samsung.android.messaging",
-                    "com.android.mms"
+                    "com.android.mms",
+                    "com.miui.mms",
+                    "com.oneplus.mms",
+                    "com.huawei.message",
+                    "com.vivo.message",
+                    "com.oppo.mms",
+                    "com.coloros.mms",
+                    "com.realme.mms",
+                    "com.motorola.messaging",
+                    "com.sonyericsson.conversations",
+                    "com.textra",
+                    "com.simplemobiletools.smsmessenger",
+                    "org.fossify.messages"
                 )
             ).toSet()
 
         private val MESSENGER_BANK_BOT_PACKAGES: Set<String> = setOf(
             "org.telegram.messenger",
+            "org.telegram.messenger.web",
             "org.telegram.plus",
-            "org.thunderdog.challegram"
+            "org.thunderdog.challegram",
+            "tw.nekomimi.nekogram",
+            "com.whatsapp",
+            "com.whatsapp.w4b"
+        )
+
+        private val INCOMING_CREDIT_KEYWORDS = listOf(
+            "пополнение", "зачисление", "зачислено", "получен перевод", "поступило", "входящий перевод",
+            "kirim", "to'ldirildi", "toldirildi", "keldi", "popolnenie", "zachislenie"
         )
 
         private val FINANCIAL_TEXT_KEYWORDS: List<String> = (
             OUTGOING_DEBIT_KEYWORDS +
                 INCOMING_OR_BILL_EXCLUSIONS +
-                listOf("счёт", "счет", "квитанц", "карта", "karta", "card")
+                INCOMING_CREDIT_KEYWORDS +
+                listOf("счёт", "счет", "квитанц", "карта", "kart", "card", "humo", "uzcard", "payme", "click", "uzum")
             ).distinct()
+
+        internal fun maskSensitiveNotificationText(raw: String): String {
+            val maskedPan = raw.replace(Regex("""\b([0-9]{4})[\s-]?[0-9]{4}[\s-]?[0-9]{4}[\s-]?([0-9]{4})\b"""), "$1 **** **** $2")
+            return maskedPan.replace(
+                Regex("""(?i)(остаток|ostatok|баланс|balans|qoldiq|доступно|balance)([^\n\r]{0,36})"""),
+                "$1 [СКРЫТО]"
+            )
+        }
+
+        internal fun extractIncomingCreditAmountUzs(rawText: String): Long? {
+            val lower = rawText.lowercase(Locale.US)
+            if (INCOMING_CREDIT_KEYWORDS.none { lower.contains(it) }) return null
+            var cutIdx = rawText.length
+            for (marker in BALANCE_TAIL_MARKERS) {
+                val idx = lower.indexOf(marker)
+                if (idx in 1 until cutIdx) {
+                    cutIdx = idx
+                }
+            }
+            val headText = rawText.substring(0, cutIdx)
+            val match = UZS_AMOUNT_REGEX.find(headText) ?: return null
+            return parseUzsWholeAmount(match.groupValues[1])
+        }
+
+        internal fun extractCardLast4Hint(rawText: String): String? {
+            val m = Regex("""(?i)(?:карт[аы]?|karta|card|\*{2,4}|•{2,4})[\s:*.-]*([0-9]{4})\b""").find(rawText)
+            return m?.groupValues?.getOrNull(1)
+        }
 
         internal fun isAllowedSourcePackageCandidate(
             sourcePackage: String,
@@ -234,6 +370,8 @@ class ArgonNotificationListenerService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val notification = sbn ?: return
         val appContext = applicationContext
+        if (notification.packageName == appContext.packageName) return
+        val captureAllApps = NotificationCaptureStore.isCaptureAllAppsEnabled(appContext)
         serviceScope.launch {
             processNotification(
                 notification = notification,
@@ -248,7 +386,8 @@ class ArgonNotificationListenerService : NotificationListenerService() {
                         bank = res.bank,
                         amountUzs = res.amountUzs
                     )
-                }
+                },
+                captureAllApps = captureAllApps
             )
         }
     }
@@ -257,7 +396,8 @@ class ArgonNotificationListenerService : NotificationListenerService() {
         notification: StatusBarNotification,
         coreProvider: () -> ArgonCoreInterface,
         onVaultUpdated: () -> Unit,
-        onReconcileConfirmed: (ReconcileResult.Confirmed) -> Unit = {}
+        onReconcileConfirmed: (ReconcileResult.Confirmed) -> Unit = {},
+        captureAllApps: Boolean = false
     ): Boolean {
         val pkg = notification.packageName ?: return false
         val extras = notification.notification.extras ?: return false
@@ -277,7 +417,8 @@ class ArgonNotificationListenerService : NotificationListenerService() {
             coreProvider = coreProvider,
             onVaultUpdated = onVaultUpdated,
             postedTimeMs = notification.postTime,
-            onReconcileConfirmed = onReconcileConfirmed
+            onReconcileConfirmed = onReconcileConfirmed,
+            captureAllApps = captureAllApps
         )
     }
 
@@ -291,7 +432,8 @@ class ArgonNotificationListenerService : NotificationListenerService() {
         coreProvider: () -> ArgonCoreInterface,
         onVaultUpdated: () -> Unit,
         postedTimeMs: Long = postedEpochSec * 1000L,
-        onReconcileConfirmed: (ReconcileResult.Confirmed) -> Unit = {}
+        onReconcileConfirmed: (ReconcileResult.Confirmed) -> Unit = {},
+        captureAllApps: Boolean = false
     ): Boolean {
         val pkg = sourcePackage ?: return false
         val bodyTexts = extractNotificationTexts(
@@ -303,13 +445,14 @@ class ArgonNotificationListenerService : NotificationListenerService() {
         if (bodyTexts.isEmpty()) return false
         val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() }
         // Предварительная фильтрация пакета и финансового содержимого ДО открытия SQLCipher (EngineHolder.getCoreOnly).
-        if (!isCandidateFinancialNotification(pkg, cleanTitle, bodyTexts)) {
+        val passesPackageGate = isAllowedSourcePackageCandidate(pkg, cleanTitle, bodyTexts) || captureAllApps
+        if (!passesPackageGate || bodyTexts.none(::hasCandidateFinancialText)) {
             return false
         }
 
         return try {
             // F3.3 / F3.7 / I-06: передаём заголовок (title) отдельно для фильтрации SMS-отправителей,
-            // и никогда не вызываем загрузку языковой модели из фонового сервиса уведомлений.
+            // и никогда не инициализируем языковую модель из фонового сервиса уведомлений.
             val core = coreProvider()
             var anyAccepted = false
             for (bodyText in bodyTexts) {
@@ -332,6 +475,17 @@ class ArgonNotificationListenerService : NotificationListenerService() {
                     when (reconcileOutcome) {
                         is ReconcileResult.Confirmed -> {
                             anyAccepted = true
+                            NotificationCaptureStore.recordEvent(
+                                CapturedNotificationRecord(
+                                    id = "rec_${outgoingDebit.rawHash.take(10)}",
+                                    sourcePackage = pkg,
+                                    title = cleanTitle ?: outgoingDebit.bank,
+                                    maskedText = maskSensitiveNotificationText(bodyText),
+                                    outcome = "RECONCILED",
+                                    amountTiyin = outgoingDebit.amountUzs * 100L,
+                                    timestampSec = postedEpochSec
+                                )
+                            )
                             onReconcileConfirmed(reconcileOutcome)
                             continue
                         }
@@ -342,7 +496,7 @@ class ArgonNotificationListenerService : NotificationListenerService() {
                     }
                 }
 
-                val outcome = try {
+                var outcome: IngestOutcome = try {
                     core.ingestNotificationWithTitle(
                         sourcePackage = pkg,
                         title = cleanTitle,
@@ -350,11 +504,88 @@ class ArgonNotificationListenerService : NotificationListenerService() {
                         timestamp = postedEpochSec
                     )
                 } catch (_: CoreException.UntrustedNotificationSource) {
-                    // Пакет вне allowlist обычных чеков (напр. новый банк из Smart Handoff) — уже проверен авто-сверителем
-                    continue
+                    if (!captureAllApps) {
+                        continue
+                    }
+                    IngestOutcome.IgnoredNotAllowed
                 }
-                if (outcome !is IngestOutcome.IgnoredNotAllowed) {
-                    anyAccepted = true
+
+                if (outcome is IngestOutcome.IgnoredNotAllowed && captureAllApps) {
+                    outcome = runCatching {
+                        core.ingestSharedText(rawText = bodyText, timestamp = postedEpochSec)
+                    }.getOrDefault(IngestOutcome.IgnoredNotAllowed)
+                }
+
+                when (outcome) {
+                    is IngestOutcome.RecordedExpense -> {
+                        anyAccepted = true
+                        NotificationCaptureStore.recordEvent(
+                            CapturedNotificationRecord(
+                                id = outcome.transactionId,
+                                sourcePackage = pkg,
+                                title = cleanTitle ?: resolveBankName(pkg, cleanTitle, bodyText),
+                                maskedText = maskSensitiveNotificationText(bodyText),
+                                outcome = "EXPENSE",
+                                amountTiyin = outcome.amountTiyin,
+                                timestampSec = postedEpochSec
+                            )
+                        )
+                    }
+                    is IngestOutcome.DetectedIncomingBill -> {
+                        anyAccepted = true
+                        NotificationCaptureStore.recordEvent(
+                            CapturedNotificationRecord(
+                                id = outcome.chatItemId,
+                                sourcePackage = pkg,
+                                title = cleanTitle ?: outcome.merchant,
+                                maskedText = maskSensitiveNotificationText(bodyText),
+                                outcome = "INCOMING_BILL",
+                                amountTiyin = outcome.amountTiyin,
+                                timestampSec = postedEpochSec
+                            )
+                        )
+                    }
+                    is IngestOutcome.UnmatchedNotification, is IngestOutcome.IgnoredNotAllowed -> {
+                        if (captureAllApps) {
+                            val creditUzs = extractIncomingCreditAmountUzs(bodyText)
+                            if (creditUzs != null) {
+                                val dedupHash = computeRawHashSha256(pkg, cleanTitle, bodyText, postedEpochSec / 60L)
+                                if (NotificationCaptureStore.markCreditSeenIfNew(dedupHash)) {
+                                    val cards = runCatching { core.listUserCards() }.getOrDefault(emptyList())
+                                    val hintLast4 = extractCardLast4Hint(bodyText)
+                                    val targetCard = (if (hintLast4 != null) cards.firstOrNull { it.cardLast4 == hintLast4 } else null)
+                                        ?: cards.firstOrNull { it.isDefault }
+                                        ?: cards.firstOrNull()
+                                    if (targetCard != null) {
+                                        val senderLabel = resolveBankName(pkg, cleanTitle, bodyText)
+                                        val receipt = runCatching {
+                                            core.recordIncomingTransfer(
+                                                cardId = targetCard.id,
+                                                senderDisplay = senderLabel,
+                                                amountTiyin = creditUzs * 100L,
+                                                nowTs = postedEpochSec
+                                            )
+                                        }.getOrNull()
+                                        if (receipt != null) {
+                                            anyAccepted = true
+                                            NotificationCaptureStore.recordEvent(
+                                                CapturedNotificationRecord(
+                                                    id = receipt.transactionId,
+                                                    sourcePackage = pkg,
+                                                    title = senderLabel,
+                                                    maskedText = maskSensitiveNotificationText(bodyText),
+                                                    outcome = "INFLOW",
+                                                    amountTiyin = creditUzs * 100L,
+                                                    timestampSec = postedEpochSec
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    is IngestOutcome.DuplicateIgnored -> Unit
                 }
             }
             if (anyAccepted) {

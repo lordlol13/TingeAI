@@ -65,9 +65,11 @@ export interface ArgonWalletState {
 
 export interface ArgonAiModelInfo {
   id: string;
+  kind?: string;
   filename: string;
   size_bytes: number;
   downloaded: boolean;
+  loaded?: boolean;
 }
 
 export interface ArgonAiStatus {
@@ -77,11 +79,26 @@ export interface ArgonAiStatus {
   llm_error: string | null;
   recommended_model_id: string | null;
   available_models: ArgonAiModelInfo[];
-  download_state: 'idle' | 'downloading' | 'verifying' | 'ready' | 'error';
+  all_models?: ArgonAiModelInfo[];
+  recommended_bundle_ids?: string[];
+  vad_installed?: boolean;
+  vad_model_id?: string | null;
+  stt_installed?: boolean;
+  stt_ready?: boolean;
+  stt_model_id?: string | null;
+  speaker_onnx_installed?: boolean;
+  speaker_onnx_ready?: boolean;
+  speaker_model_id?: string | null;
+  ocr_installed?: boolean;
+  ocr_ready?: boolean;
+  download_state: 'idle' | 'downloading' | 'verifying' | 'extracting' | 'ready' | 'error';
   download_model_id: string | null;
   downloaded_bytes: number;
   total_bytes: number;
   download_error: string | null;
+  queue_index?: number;
+  queue_total?: number;
+  download_speed_bps?: number;
   network_state: 'UNMETERED' | 'METERED' | 'OFFLINE' | 'UNKNOWN';
   storage_available_bytes: number;
   storage_required_bytes: number;
@@ -90,6 +107,75 @@ export interface ArgonAiStatus {
   cloud_base_url: string;
   cloud_model: string;
   cloud_key_masked: string;
+}
+
+export interface ArgonModelSelfTestItem {
+  kind: string;
+  ok: boolean;
+  model_id: string | null;
+  latency_ms: number;
+  details: string;
+}
+
+export interface ArgonNativeScanResult {
+  ok: boolean;
+  cancelled: boolean;
+  mode?: string;
+  qr_type?: string;
+  raw_qr?: string | null;
+  merchant?: string | null;
+  amount_tiyin?: number | null;
+  card_pan?: string | null;
+  provider_hint?: string | null;
+  raw_text?: string | null;
+  ocr_lines?: string[];
+  is_neural_ocr?: boolean;
+  summary_ru?: string;
+  error?: string;
+}
+
+export interface ArgonCapturedNotification {
+  id: string;
+  source_package: string;
+  title: string;
+  masked_text: string;
+  outcome: string;
+  amount_tiyin: number | null;
+  timestamp_sec: number;
+}
+
+export interface ArgonSystemPermissions {
+  is_native_android: boolean;
+  notification_access_granted: boolean;
+  battery_optimization_ignored: boolean;
+  microphone_granted: boolean;
+  camera_granted: boolean;
+  oem_vendor: string;
+  capture_all_apps: boolean;
+  recent_notifications: ArgonCapturedNotification[];
+}
+
+export interface ArgonSpeakerStatus {
+  enrolled: boolean;
+  profile: {
+    model_id: string;
+    dim: number;
+    samples: number;
+    threshold: number;
+    created_at: number;
+  } | null;
+  onnx_installed: boolean;
+  onnx_ready: boolean;
+  active_model_id: string;
+}
+
+export interface ArgonChatFeedItem {
+  id: string;
+  role: string;
+  trigger_kind: string | null;
+  body_text: string;
+  status: string;
+  created_at: number;
 }
 
 export interface ArgonPendingTx {
@@ -329,6 +415,8 @@ declare global {
     __tiyinNativeResolve?: (reqId: string, status: number, bodyJson: string) => void;
     __tiyinNativeVoiceEvent?: (eventType: 'partial' | 'final' | 'error', text: string) => void;
     __tiyinNativeAiEvent?: (statusJson: string) => void;
+    __tiyinVaultUpdated?: (payloadJson: string) => void;
+    __tiyinSharedText?: (payloadJson: string) => void;
     __tiyinHandleBack?: () => 'handled' | 'exit';
   }
 }
@@ -369,17 +457,33 @@ export function isNativeAndroidBridge(): boolean {
   );
 }
 
+const LONG_NATIVE_TIMEOUT_PATHS = new Set([
+  '/api/ai/load',
+  '/api/models/load',
+  '/api/models/test',
+  '/api/qr/scan',
+  '/api/ocr/scan',
+  '/api/voice/speaker-enroll-sample',
+  '/api/voice/speaker-verify',
+]);
+
+export function resolveNativeRequestTimeoutMs(path: string): number {
+  const clean = path.split('?')[0];
+  return LONG_NATIVE_TIMEOUT_PATHS.has(clean) ? 120_000 : 35_000;
+}
+
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   if (isNativeAndroidBridge()) {
     const bridge = window.__TIYIN_NATIVE__!;
     const method = (init?.method ?? 'GET').toUpperCase();
     const bodyJson = typeof init?.body === 'string' ? init.body : '';
     const reqId = `nat-${++nativeReqSeq}-${Date.now()}`;
+    const timeoutMs = resolveNativeRequestTimeoutMs(path);
     return new Promise<T>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         pendingNativeCalls.delete(reqId);
         reject(new Error('Превышено время ожидания ответа ArgonCore'));
-      }, 30_000);
+      }, timeoutMs);
       pendingNativeCalls.set(reqId, {
         resolve: resolve as (val: unknown) => void,
         reject,
@@ -595,11 +699,140 @@ export function cancelAiModelDownloadApi(): Promise<ArgonAiStatus> {
   });
 }
 
-export function loadAiModelApi(): Promise<ArgonAiStatus> {
+export function loadAiModelApi(payload?: {
+  model_id?: string;
+  kind?: string;
+}): Promise<ArgonAiStatus> {
   return apiRequest<ArgonAiStatus>('/api/ai/load', {
     method: 'POST',
-    body: JSON.stringify({}),
+    body: JSON.stringify(payload ?? {}),
   });
+}
+
+export function startModelBundleDownloadApi(allowMetered: boolean): Promise<ArgonAiStatus> {
+  return apiRequest<ArgonAiStatus>('/api/models/download', {
+    method: 'POST',
+    body: JSON.stringify({ bundle: 'recommended', allow_metered: allowMetered }),
+  });
+}
+
+export function deleteModelApi(modelId: string): Promise<ArgonAiStatus> {
+  return apiRequest<ArgonAiStatus>('/api/models/delete', {
+    method: 'POST',
+    body: JSON.stringify({ model_id: modelId }),
+  });
+}
+
+export function testModelsApi(kind = 'ALL'): Promise<{
+  results: ArgonModelSelfTestItem[];
+  ai_status: ArgonAiStatus;
+}> {
+  return apiRequest('/api/models/test', {
+    method: 'POST',
+    body: JSON.stringify({ kind }),
+  });
+}
+
+export function startNativeQrScanApi(sourceCardId?: string): Promise<ArgonNativeScanResult> {
+  return apiRequest<ArgonNativeScanResult>('/api/qr/scan', {
+    method: 'POST',
+    body: JSON.stringify({ source_card_id: sourceCardId ?? '' }),
+  });
+}
+
+export function startNativeOcrScanApi(sourceCardId?: string): Promise<ArgonNativeScanResult> {
+  return apiRequest<ArgonNativeScanResult>('/api/ocr/scan', {
+    method: 'POST',
+    body: JSON.stringify({ source_card_id: sourceCardId ?? '' }),
+  });
+}
+
+export function recordScannedReceiptApi(payload: {
+  source_card_id?: string;
+  merchant: string;
+  amount_tiyin: number;
+  raw_text?: string;
+}): Promise<{ ok: boolean; summary_ru: string; state: ArgonWalletState }> {
+  return apiRequest('/api/qr/record-receipt', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchSystemPermissionsApi(): Promise<ArgonSystemPermissions> {
+  return apiRequest<ArgonSystemPermissions>('/api/system/permissions', { method: 'GET' });
+}
+
+export function openNotificationAccessApi(): Promise<{ ok: boolean; permissions: ArgonSystemPermissions }> {
+  return apiRequest('/api/system/open-notification-access', { method: 'POST', body: JSON.stringify({}) });
+}
+
+export function openBatterySettingsApi(): Promise<{ ok: boolean; permissions: ArgonSystemPermissions }> {
+  return apiRequest('/api/system/open-battery-settings', { method: 'POST', body: JSON.stringify({}) });
+}
+
+export function openAutostartSettingsApi(): Promise<{ ok: boolean; permissions: ArgonSystemPermissions }> {
+  return apiRequest('/api/system/open-autostart', { method: 'POST', body: JSON.stringify({}) });
+}
+
+export function setCaptureAllAppsApi(enabled: boolean): Promise<{ ok: boolean; permissions: ArgonSystemPermissions }> {
+  return apiRequest('/api/system/capture-all-apps', {
+    method: 'POST',
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export function testNotificationIngestApi(payload?: {
+  package_name?: string;
+  title?: string;
+  text?: string;
+}): Promise<{
+  ok: boolean;
+  summary_ru: string;
+  permissions: ArgonSystemPermissions;
+  state: ArgonWalletState;
+}> {
+  return apiRequest('/api/notifications/test-ingest', {
+    method: 'POST',
+    body: JSON.stringify(payload ?? {}),
+  });
+}
+
+export function fetchSpeakerStatusApi(): Promise<ArgonSpeakerStatus> {
+  return apiRequest<ArgonSpeakerStatus>('/api/voice/speaker-status', { method: 'GET' });
+}
+
+export function enrollSpeakerSampleApi(): Promise<{
+  ok: boolean;
+  samples_collected: number;
+  samples_required: number;
+  model_id: string;
+  is_neural_onnx: boolean;
+  speaker: ArgonSpeakerStatus;
+}> {
+  return apiRequest('/api/voice/speaker-enroll-sample', { method: 'POST', body: JSON.stringify({}) });
+}
+
+export function finishSpeakerEnrollApi(): Promise<{ ok: boolean; speaker: ArgonSpeakerStatus }> {
+  return apiRequest('/api/voice/speaker-enroll-finish', { method: 'POST', body: JSON.stringify({}) });
+}
+
+export function verifySpeakerVoiceApi(): Promise<{
+  ok: boolean;
+  decision: string;
+  score: number;
+  model_id: string;
+  is_neural_onnx: boolean;
+}> {
+  return apiRequest('/api/voice/speaker-verify', { method: 'POST', body: JSON.stringify({}) });
+}
+
+export function deleteSpeakerProfileApi(): Promise<{ ok: boolean; speaker: ArgonSpeakerStatus }> {
+  return apiRequest('/api/voice/speaker-delete', { method: 'POST', body: JSON.stringify({}) });
+}
+
+export function fetchChatFeedApi(): Promise<{ items: ArgonChatFeedItem[] }> {
+  return apiRequest<{ items: ArgonChatFeedItem[] }>('/api/chat-feed', { method: 'GET' });
 }
 
 export function unloadAiModelApi(): Promise<ArgonAiStatus> {

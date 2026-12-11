@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Mic,
   Plus,
+  QrCode,
   RotateCcw,
   Settings,
   X,
@@ -15,8 +16,10 @@ import {
   type ArgonContactCandidate,
   type ArgonPendingTx,
   type ArgonWalletState,
+  fetchChatFeedApi,
   sendA2UiActionApi,
   sendCommandApi,
+  startNativeQrScanApi,
   tiyinToUzs,
 } from '../../api/argonClient';
 import {
@@ -356,6 +359,48 @@ export function MainTiyinChatScreen({
     onConsumeVoiceCommand?.();
     void dispatchCommand(initialVoiceCommand);
   }, [dispatchCommand, initialVoiceCommand, onConsumeVoiceCommand]);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchChatFeedApi()
+      .then((res) => {
+        if (cancelled || !Array.isArray(res.items) || res.items.length === 0) return;
+        setMessages((prev) => {
+          const existingIds = new Set(prev.map((m) => m.id));
+          const additions: ChatMessage[] = res.items
+            .slice(0, 3)
+            .filter((item) => item.body_text && !existingIds.has(`feed-${item.id}`))
+            .map((item) => ({
+              id: `feed-${item.id}`,
+              role: 'assistant' as const,
+              kind: 'text' as const,
+              text: item.body_text,
+              badge: 'Напоминание',
+            }));
+          return additions.length > 0 ? [...prev, ...additions] : prev;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleScanQrInChat = async () => {
+    if (isThinking) return;
+    try {
+      const scan = await startNativeQrScanApi(activeCard?.id);
+      if (scan.cancelled || !scan.ok) return;
+      const summary = scan.summary_ru || scan.raw_text || scan.raw_qr || 'QR распознан';
+      if (scan.raw_text && scan.raw_text.trim().length > 0) {
+        void dispatchCommand(scan.raw_text.trim());
+      } else {
+        void dispatchCommand(summary);
+      }
+    } catch {
+      // Ignore canceled or transient camera errors
+    }
+  };
 
   const handleSubmitText = (e: React.FormEvent) => {
     e.preventDefault();
@@ -929,6 +974,18 @@ export function MainTiyinChatScreen({
           >
             <Plus className="h-[17px] w-[17px]" strokeWidth={1.9} />
           </button>
+
+          {isNativeAndroid && (
+            <button
+              type="button"
+              data-testid="chat-qr-scan-btn"
+              aria-label="Сканировать QR или чек"
+              onClick={() => void handleScanQrInChat()}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[#71717A] transition-colors hover:bg-[#F4F4F5] hover:text-[#111114] cursor-pointer"
+            >
+              <QrCode className="h-[16px] w-[16px]" strokeWidth={1.9} />
+            </button>
+          )}
 
           <input
             type="text"

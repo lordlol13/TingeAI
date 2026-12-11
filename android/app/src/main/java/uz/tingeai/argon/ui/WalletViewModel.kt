@@ -223,6 +223,15 @@ class WalletViewModel : ViewModel() {
         }
     }
 
+    fun consumeAssistantDraft() {
+        _uiState.update { state ->
+            state.copy(
+                assistantDraftText = null,
+                assistantDraftChannel = null,
+            )
+        }
+    }
+
     fun revealCardBalance() {
         revealBalanceJob?.cancel()
         revealBalanceJob = viewModelScope.launch {

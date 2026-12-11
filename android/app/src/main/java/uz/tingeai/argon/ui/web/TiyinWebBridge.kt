@@ -58,13 +58,22 @@ import uniffi.argon_core.WalletSnapshot
 import uz.tingeai.argon.EngineHolder
 import uz.tingeai.argon.llm.LocalModelManager
 import uz.tingeai.argon.llm.ModelCatalogEntry
-import uz.tingeai.argon.llm.ModelDownloadState
+import uz.tingeai.argon.llm.ModelInstallCoordinator
+import uz.tingeai.argon.notifications.ArgonNotificationListenerService
+import uz.tingeai.argon.notifications.NotificationCaptureStore
+import uz.tingeai.argon.notifications.OemBackgroundHelper
 import uz.tingeai.argon.payments.PaymentHandoffLauncher
 import uz.tingeai.argon.security.ConfirmationSigner
 import uz.tingeai.argon.util.Money
+import uz.tingeai.argon.vision.BillOcrEngine
+import uz.tingeai.argon.vision.BillScanOutcome
 import uz.tingeai.argon.voice.AudioCapture
 import uz.tingeai.argon.voice.OfflineSpeechRecognizer
+import uz.tingeai.argon.voice.SpeakerEmbedder
 import uz.tingeai.argon.voice.SttRecognitionResult
+import uniffi.argon_core.ChatItem
+import uniffi.argon_core.IngestOutcome
+import uniffi.argon_core.SpeakerDecision
 
 private val TASHKENT_ZONE: ZoneId = ZoneId.of("Asia/Tashkent")
 private val SHORT_DAY_FORMATTER: DateTimeFormatter =
@@ -258,6 +267,7 @@ internal class TiyinWebBridge(
     private val scope: CoroutineScope,
     private val onUiReadyCallback: (() -> Unit)? = null,
     private val onUiErrorCallback: ((String) -> Unit)? = null,
+    private val onLaunchNativeScanner: ((mode: String, sourceCardId: String, callback: (NativeScannerOutput) -> Unit) -> Unit)? = null,
 ) {
     private val voiceListeningFlag = AtomicBoolean(false)
     @Volatile
@@ -267,20 +277,7 @@ internal class TiyinWebBridge(
     @Volatile
     private var lastVoiceTranscript: String = ""
 
-    @Volatile
-    private var modelDownloadJob: Job? = null
-    @Volatile
-    private var downloadStateWire: String = "idle"
-    @Volatile
-    private var downloadModelId: String? = null
-    @Volatile
-    private var downloadedBytes: Long = 0L
-    @Volatile
-    private var downloadTotalBytes: Long = 0L
-    @Volatile
-    private var downloadErrorMsg: String? = null
-    @Volatile
-    private var lastDownloadEmitMs: Long = 0L
+    private var eventsJob: Job? = null
 
     private val cloudPrefs by lazy {
         activity.applicationContext.getSharedPreferences("argon_ai_cloud_prefs", Context.MODE_PRIVATE)
@@ -288,8 +285,25 @@ internal class TiyinWebBridge(
 
     init {
         scope.launch(Dispatchers.IO) {
-            if (LocalModelManager.resolveLocalModelFile(activity) != null && core.llmStatus() is LlmStatus.NotLoaded) {
-                runCatching { LocalModelManager.loadModelIfPresent(activity, core) }
+            ModelInstallCoordinator.initializeAllInstalledSubsystems(activity, core)
+        }
+        eventsJob = scope.launch {
+            launch {
+                ModelInstallCoordinator.events.collect {
+                    withContext(Dispatchers.IO) {
+                        emitAiStatusEvent()
+                    }
+                }
+            }
+            launch {
+                EngineHolder.vaultEvents.collect { ts ->
+                    emitVaultUpdatedEvent(ts, null)
+                }
+            }
+            launch {
+                EngineHolder.reconcileEvents.collect { ev ->
+                    emitVaultUpdatedEvent(System.currentTimeMillis(), "${ev.bank}: ${Money.formatWithSpaces(ev.amountUzs)} сум")
+                }
             }
         }
     }
@@ -318,10 +332,23 @@ internal class TiyinWebBridge(
         }
     }
 
+    fun emitSharedTextEvent(text: String, channel: String? = null) {
+        val payload = JSONObject()
+            .put("text", text)
+            .put("channel", channel ?: "SMS")
+            .toString()
+        val js =
+            "window.__tiyinSharedText && " +
+                "window.__tiyinSharedText(${JSONObject.quote(payload)});"
+        webView.post {
+            webView.evaluateJavascript(js, null)
+        }
+    }
+
     fun release() {
         stopVoiceCaptureInternal()
-        modelDownloadJob?.cancel()
-        modelDownloadJob = null
+        eventsJob?.cancel()
+        eventsJob = null
     }
 
     private fun deliverResponse(reqId: String, status: Int, bodyJson: String) {
@@ -338,6 +365,19 @@ internal class TiyinWebBridge(
         val js =
             "window.__tiyinNativeAiEvent && " +
                 "window.__tiyinNativeAiEvent(${JSONObject.quote(statusJson)});"
+        webView.post {
+            webView.evaluateJavascript(js, null)
+        }
+    }
+
+    private fun emitVaultUpdatedEvent(tsMs: Long, banner: String?) {
+        val payload = JSONObject()
+            .put("ts", tsMs)
+            .put("banner", banner ?: JSONObject.NULL)
+            .toString()
+        val js =
+            "window.__tiyinVaultUpdated && " +
+                "window.__tiyinVaultUpdated(${JSONObject.quote(payload)});"
         webView.post {
             webView.evaluateJavascript(js, null)
         }
@@ -563,6 +603,9 @@ internal class TiyinWebBridge(
                     throw IllegalArgumentException("Карта и текст команды обязательны")
                 }
                 val proposal = withContext(Dispatchers.IO) {
+                    if (core.llmStatus() is LlmStatus.NotLoaded && LocalModelManager.resolveLocalModelFile(activity) != null) {
+                        runCatching { LocalModelManager.loadModelIfPresent(activity, core) }
+                    }
                     core.proposeCommandRu(sourceCardId, commandRu, TxOrigin.TEXT, nowSec)
                 }
                 if (proposal is CommandProposal.NeedsClarification) {
@@ -604,39 +647,72 @@ internal class TiyinWebBridge(
                 200 to result.toString()
             }
 
-            "/api/ai/status" -> {
+            "/api/ai/status", "/api/models/status" -> {
                 requireMethod(method, "GET")
                 val result = withContext(Dispatchers.IO) { buildAiStatusJson() }
                 200 to result.toString()
             }
 
-            "/api/ai/download" -> {
+            "/api/ai/download", "/api/models/download" -> {
                 requireMethod(method, "POST")
+                val bundle = body.optString("bundle", "").trim()
                 val requestedId = body.optString("model_id", "").trim().ifEmpty { null }
                 val allowMetered = body.optBoolean("allow_metered", false)
-                startNativeModelDownload(requestedId, allowMetered)
+                withContext(Dispatchers.IO) {
+                    if (bundle.equals("recommended", ignoreCase = true)) {
+                        val ids = LocalModelManager.recommendedBundleIds(activity)
+                        ModelInstallCoordinator.startBundleDownload(activity, core, ids, allowMetered)
+                    } else {
+                        ModelInstallCoordinator.startSingleDownload(activity, core, requestedId, allowMetered)
+                    }
+                }
                 val result = withContext(Dispatchers.IO) { buildAiStatusJson() }
                 200 to result.toString()
             }
 
-            "/api/ai/download/cancel" -> {
+            "/api/ai/download/cancel", "/api/models/cancel" -> {
                 requireMethod(method, "POST")
-                modelDownloadJob?.cancel()
-                modelDownloadJob = null
-                downloadStateWire = "idle"
-                downloadErrorMsg = null
+                ModelInstallCoordinator.cancel()
                 val result = withContext(Dispatchers.IO) { buildAiStatusJson() }
                 emitAiStatusEvent()
                 200 to result.toString()
             }
 
-            "/api/ai/load" -> {
+            "/api/ai/load", "/api/models/load" -> {
                 requireMethod(method, "POST")
-                val loadRes = withContext(Dispatchers.IO) { LocalModelManager.loadModelIfPresent(activity, core) }
-                if (loadRes.isFailure) {
-                    throw IllegalStateException(
-                        loadRes.exceptionOrNull()?.message ?: "Не удалось загрузить локальную модель",
-                    )
+                val requestedId = body.optString("model_id", "").trim().ifEmpty { null }
+                val kind = body.optString("kind", "").trim().uppercase(Locale.ROOT).ifEmpty { null }
+                withContext(Dispatchers.IO) {
+                    if (kind == null || kind == "LLM") {
+                        val loadRes = if (requestedId != null) {
+                            val entry = LocalModelManager.findCatalogEntryById(activity, requestedId)
+                            if (entry != null && !entry.kind.equals("LLM", ignoreCase = true)) {
+                                val okInit = ModelInstallCoordinator.initializeSubsystemForEntry(activity, core, entry)
+                                if (!okInit) throw IllegalStateException("Не удалось активировать ${entry.id}")
+                                null
+                            } else {
+                                LocalModelManager.loadModelById(activity, core, requestedId)
+                            }
+                        } else {
+                            LocalModelManager.loadModelIfPresent(activity, core)
+                        }
+                        if (loadRes != null && loadRes.isFailure) {
+                            throw IllegalStateException(
+                                loadRes.exceptionOrNull()?.message ?: "Не удалось загрузить локальную модель",
+                            )
+                        }
+                    } else {
+                        val okInit = when (kind) {
+                            "STT" -> OfflineSpeechRecognizer.initialize(activity)
+                            "SPEAKER_EMBEDDING" -> SpeakerEmbedder.initializeNeuralExtractor(activity)
+                            "OCR", "OCR_DET", "OCR_REC" -> BillOcrEngine.initialize(activity)
+                            "VAD" -> LocalModelManager.resolveLocalArtifactByKind(activity, "VAD") != null
+                            else -> throw IllegalArgumentException("Неизвестный тип модели: $kind")
+                        }
+                        if (!okInit) {
+                            throw IllegalStateException("Модель $kind не установлена или не удалось её инициализировать")
+                        }
+                    }
                 }
                 val result = withContext(Dispatchers.IO) { buildAiStatusJson() }
                 200 to result.toString()
@@ -647,6 +723,56 @@ internal class TiyinWebBridge(
                 withContext(Dispatchers.IO) { core.llmUnload() }
                 val result = withContext(Dispatchers.IO) { buildAiStatusJson() }
                 200 to result.toString()
+            }
+
+            "/api/models/delete" -> {
+                requireMethod(method, "POST")
+                val modelId = body.optString("model_id", "").trim()
+                if (modelId.isEmpty()) throw IllegalArgumentException("model_id обязателен")
+                withContext(Dispatchers.IO) {
+                    val entry = LocalModelManager.findCatalogEntryById(activity, modelId)
+                    if (entry != null) {
+                        when (entry.kind.uppercase(Locale.ROOT)) {
+                            "LLM" -> {
+                                val loaded = (core.llmStatus() as? LlmStatus.Ready)?.modelId
+                                if (loaded == modelId) core.llmUnload()
+                            }
+                            "STT" -> OfflineSpeechRecognizer.release()
+                            "SPEAKER_EMBEDDING" -> SpeakerEmbedder.closeNeuralExtractor()
+                            "OCR_DET", "OCR_REC" -> BillOcrEngine.release()
+                        }
+                    }
+                    LocalModelManager.deleteCatalogModel(activity, modelId)
+                }
+                val result = withContext(Dispatchers.IO) { buildAiStatusJson() }
+                200 to result.toString()
+            }
+
+            "/api/models/test" -> {
+                requireMethod(method, "POST")
+                val kind = body.optString("kind", "ALL").trim().uppercase(Locale.ROOT).ifEmpty { "ALL" }
+                val kindsToRun = if (kind == "ALL") {
+                    listOf("LLM", "VAD", "STT", "SPEAKER_EMBEDDING", "OCR")
+                } else {
+                    listOf(kind)
+                }
+                val resultsArr = JSONArray()
+                for (k in kindsToRun) {
+                    val testRes = ModelInstallCoordinator.runSelfTest(activity, core, k)
+                    resultsArr.put(
+                        JSONObject()
+                            .put("kind", testRes.kind)
+                            .put("ok", testRes.ok)
+                            .put("model_id", testRes.modelId ?: JSONObject.NULL)
+                            .put("latency_ms", testRes.latencyMs)
+                            .put("details", testRes.details),
+                    )
+                }
+                val statusJson = withContext(Dispatchers.IO) { buildAiStatusJson() }
+                200 to JSONObject()
+                    .put("results", resultsArr)
+                    .put("ai_status", statusJson)
+                    .toString()
             }
 
             "/api/ai/cloud-config" -> {
@@ -703,6 +829,269 @@ internal class TiyinWebBridge(
                     .put("ok", true)
                     .put("transcript", finalText)
                     .toString()
+            }
+
+            "/api/qr/scan", "/api/ocr/scan" -> {
+                requireMethod(method, "POST")
+                val mode = if (path == "/api/ocr/scan") "ocr" else "qr"
+                val sourceCardId = body.optString("source_card_id", "").trim().ifEmpty {
+                    withContext(Dispatchers.IO) {
+                        core.getWalletSnapshot().cards.firstOrNull()?.id.orEmpty()
+                    }
+                }
+                val scanOut = awaitNativeScanner(mode, sourceCardId)
+                200 to buildScannerResponseJson(scanOut, nowSec).toString()
+            }
+
+            "/api/qr/record-receipt" -> {
+                requireMethod(method, "POST")
+                val sourceCardId = body.optString("source_card_id", "").trim()
+                val merchant = body.optString("merchant", "Чек QR/OCR").trim().ifEmpty { "Чек QR/OCR" }
+                val amountTiyin = body.optLong("amount_tiyin", 0L)
+                val rawText = body.optString("raw_text", "").trim()
+                val result = withContext(Dispatchers.IO) {
+                    val cards = core.listUserCards()
+                    val card = (if (sourceCardId.isNotEmpty()) cards.firstOrNull { it.id == sourceCardId } else null)
+                        ?: cards.firstOrNull { it.isDefault }
+                        ?: cards.firstOrNull()
+                        ?: throw IllegalStateException("Добавьте карту перед записью чека")
+                    var recordedSummary = "Чек сохранён"
+                    val formattedSum = Money.formatWithSpaces(amountTiyin / 100L)
+                    val ingestMsg = if (amountTiyin > 0L) {
+                        "Оплата: $formattedSum сум, карта *${card.cardLast4}, $merchant"
+                    } else {
+                        rawText
+                    }
+                    val outcome = if (ingestMsg.isNotBlank()) {
+                        core.ingestSharedText(ingestMsg, nowSec)
+                    } else {
+                        IngestOutcome.UnmatchedNotification
+                    }
+                    when (outcome) {
+                        is IngestOutcome.RecordedExpense -> {
+                            recordedSummary = "Расход ${Money.formatTiyinToUzs(outcome.amountTiyin)} ($merchant) записан"
+                        }
+                        is IngestOutcome.DetectedIncomingBill -> {
+                            recordedSummary = "Обнаружен счёт: ${outcome.merchant} (${Money.formatTiyinToUzs(outcome.amountTiyin)})"
+                        }
+                        is IngestOutcome.DuplicateIgnored -> {
+                            recordedSummary = "Этот чек уже учтён"
+                        }
+                        is IngestOutcome.UnmatchedNotification, is IngestOutcome.IgnoredNotAllowed -> {
+                            if (amountTiyin > 0L) {
+                                val fallbackIngest = "Оплата: $formattedSum сум, карта *${card.cardLast4}, $merchant"
+                                val fbOutcome = core.ingestSharedText(fallbackIngest, nowSec)
+                                recordedSummary = if (fbOutcome is IngestOutcome.RecordedExpense) {
+                                    "Расход ${Money.formatTiyinToUzs(amountTiyin)} ($merchant) записан"
+                                } else {
+                                    "Чек распознан ($merchant)"
+                                }
+                            }
+                        }
+                    }
+                    EngineHolder.notifyVaultUpdated()
+                    JSONObject()
+                        .put("ok", true)
+                        .put("summary_ru", recordedSummary)
+                        .put("state", buildWalletStateJson())
+                }
+                200 to result.toString()
+            }
+
+            "/api/system/permissions" -> {
+                requireMethod(method, "GET")
+                val obj = withContext(Dispatchers.IO) { buildSystemPermissionsJson() }
+                200 to obj.toString()
+            }
+
+            "/api/system/open-notification-access" -> {
+                requireMethod(method, "POST")
+                val opened = OemBackgroundHelper.launchNotificationListenerSettings(activity)
+                200 to JSONObject()
+                    .put("ok", opened)
+                    .put("permissions", withContext(Dispatchers.IO) { buildSystemPermissionsJson() })
+                    .toString()
+            }
+
+            "/api/system/open-battery-settings" -> {
+                requireMethod(method, "POST")
+                val opened = OemBackgroundHelper.launchBatteryOptimizationExemption(activity)
+                200 to JSONObject()
+                    .put("ok", opened)
+                    .put("permissions", withContext(Dispatchers.IO) { buildSystemPermissionsJson() })
+                    .toString()
+            }
+
+            "/api/system/open-autostart" -> {
+                requireMethod(method, "POST")
+                val opened = OemBackgroundHelper.launchOemAutostartSettings(activity)
+                200 to JSONObject()
+                    .put("ok", opened)
+                    .put("permissions", withContext(Dispatchers.IO) { buildSystemPermissionsJson() })
+                    .toString()
+            }
+
+            "/api/system/capture-all-apps" -> {
+                requireMethod(method, "POST")
+                val enabled = body.optBoolean("enabled", true)
+                NotificationCaptureStore.setCaptureAllAppsEnabled(activity, enabled)
+                val perms = withContext(Dispatchers.IO) { buildSystemPermissionsJson() }
+                200 to JSONObject().put("ok", true).put("permissions", perms).toString()
+            }
+
+            "/api/notifications/test-ingest" -> {
+                requireMethod(method, "POST")
+                val pkg = body.optString("package_name", "com.miui.mms").trim().ifEmpty { "com.miui.mms" }
+                val title = body.optString("title", "HUMOCARD").trim().ifEmpty { "HUMOCARD" }
+                val cards = withContext(Dispatchers.IO) { core.listUserCards() }
+                val defaultLast4 = cards.firstOrNull { it.isDefault }?.cardLast4 ?: cards.firstOrNull()?.cardLast4 ?: "4911"
+                val uniqueMin = ((System.currentTimeMillis() / 1000L) % 900L + 100L)
+                val rawText = body.optString(
+                    "text",
+                    "Pokupka: Karta *$defaultLast4, 24 ${uniqueMin}.00 UZS, KORZINKA TEST, ostatok 1 500 000 UZS",
+                ).trim()
+                val captureAll = NotificationCaptureStore.isCaptureAllAppsEnabled(activity)
+                val service = ArgonNotificationListenerService()
+                val accepted = service.processNotificationFields(
+                    sourcePackage = pkg,
+                    title = title,
+                    bigText = null,
+                    text = rawText,
+                    textLines = null,
+                    postedEpochSec = nowSec,
+                    coreProvider = { core },
+                    onVaultUpdated = { EngineHolder.notifyVaultUpdated() },
+                    captureAllApps = captureAll,
+                )
+                val result = withContext(Dispatchers.IO) {
+                    JSONObject()
+                        .put("ok", accepted)
+                        .put(
+                            "summary_ru",
+                            if (accepted) {
+                                "Уведомление от $title ($pkg) успешно распознано и сохранено!"
+                            } else {
+                                "Сообщение отфильтровано (проверьте сумму UZS и формат)"
+                            },
+                        )
+                        .put("permissions", buildSystemPermissionsJson())
+                        .put("state", buildWalletStateJson())
+                }
+                200 to result.toString()
+            }
+
+            "/api/voice/speaker-status" -> {
+                requireMethod(method, "GET")
+                val res = withContext(Dispatchers.IO) { buildSpeakerStatusJson() }
+                200 to res.toString()
+            }
+
+            "/api/voice/speaker-enroll-sample" -> {
+                requireMethod(method, "POST")
+                val hasAudioPermission = ContextCompat.checkSelfPermission(
+                    activity,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!hasAudioPermission) {
+                    activity.runOnUiThread {
+                        ActivityCompat.requestPermissions(
+                            activity,
+                            arrayOf(Manifest.permission.RECORD_AUDIO),
+                            4103,
+                        )
+                    }
+                    throw IllegalStateException("Разрешите доступ к микрофону и повторите запись образца")
+                }
+                val pcm = captureShortSampleInMemory(durationSec = 3)
+                val res = withContext(Dispatchers.IO) {
+                    SpeakerEmbedder.initializeNeuralExtractor(activity)
+                    val emb = SpeakerEmbedder.extractEmbeddingWithMetadata(pcm, activity)
+                    java.util.Arrays.fill(pcm, 0f)
+                    val st = core.speakerEnrollAddSample(emb.embedding, emb.modelId, nowSec)
+                    JSONObject()
+                        .put("ok", true)
+                        .put("samples_collected", st.samplesCollected.toInt())
+                        .put("samples_required", st.samplesRequired.toInt())
+                        .put("model_id", emb.modelId)
+                        .put("is_neural_onnx", emb.isNeuralOnnx)
+                        .put("speaker", buildSpeakerStatusJson())
+                }
+                200 to res.toString()
+            }
+
+            "/api/voice/speaker-enroll-finish" -> {
+                requireMethod(method, "POST")
+                val res = withContext(Dispatchers.IO) {
+                    val profile = core.speakerEnrollFinish(nowSec)
+                    JSONObject()
+                        .put("ok", true)
+                        .put("profile", speakerProfileToJson(profile))
+                        .put("speaker", buildSpeakerStatusJson())
+                }
+                200 to res.toString()
+            }
+
+            "/api/voice/speaker-verify" -> {
+                requireMethod(method, "POST")
+                val hasAudioPermission = ContextCompat.checkSelfPermission(
+                    activity,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!hasAudioPermission) {
+                    activity.runOnUiThread {
+                        ActivityCompat.requestPermissions(
+                            activity,
+                            arrayOf(Manifest.permission.RECORD_AUDIO),
+                            4104,
+                        )
+                    }
+                    throw IllegalStateException("Разрешите доступ к микрофону и повторите проверку голоса")
+                }
+                val pcm = captureShortSampleInMemory(durationSec = 3)
+                val res = withContext(Dispatchers.IO) {
+                    SpeakerEmbedder.initializeNeuralExtractor(activity)
+                    val emb = SpeakerEmbedder.extractEmbeddingWithMetadata(pcm, activity)
+                    java.util.Arrays.fill(pcm, 0f)
+                    val decision = core.speakerVerify(emb.embedding, emb.modelId)
+                    val (status, score) = when (decision) {
+                        is SpeakerDecision.Owner -> "OWNER" to decision.score.toDouble()
+                        is SpeakerDecision.NotOwner -> "NOT_OWNER" to decision.score.toDouble()
+                        is SpeakerDecision.NoProfile -> "NO_PROFILE" to 0.0
+                        is SpeakerDecision.ModelMismatch -> "MODEL_MISMATCH" to 0.0
+                    }
+                    JSONObject()
+                        .put("ok", status == "OWNER")
+                        .put("decision", status)
+                        .put("score", score)
+                        .put("model_id", emb.modelId)
+                        .put("is_neural_onnx", emb.isNeuralOnnx)
+                }
+                200 to res.toString()
+            }
+
+            "/api/voice/speaker-delete" -> {
+                requireMethod(method, "POST")
+                val res = withContext(Dispatchers.IO) {
+                    core.speakerDeleteProfile()
+                    JSONObject().put("ok", true).put("speaker", buildSpeakerStatusJson())
+                }
+                200 to res.toString()
+            }
+
+            "/api/chat-feed" -> {
+                requireMethod(method, "GET")
+                val res = withContext(Dispatchers.IO) {
+                    val cards = core.listUserCards()
+                    val defCard = cards.firstOrNull { it.isDefault }?.id ?: cards.firstOrNull()?.id
+                    if (defCard != null) {
+                        runCatching { core.evaluateDeterministicTriggers(defCard, nowSec) }
+                    }
+                    val items = runCatching { core.getActiveChatFeed(nowSec) }.getOrDefault(emptyList())
+                    val arr = JSONArray()
+                    items.forEach { item -> arr.put(chatItemToJson(item)) }
+                    JSONObject().put("items", arr)
+                }
+                200 to res.toString()
             }
 
             else -> throw HttpNotFoundException("Unknown endpoint: $path")
@@ -999,96 +1388,166 @@ internal class TiyinWebBridge(
             .put("recurring_bills", billsArr)
     }
 
-    private fun startNativeModelDownload(requestedModelId: String?, allowMetered: Boolean) {
-        if (modelDownloadJob?.isActive == true) return
-        val chosenEntry: ModelCatalogEntry = if (!requestedModelId.isNullOrEmpty()) {
-            LocalModelManager.findCatalogEntryById(activity, requestedModelId)
-        } else {
-            LocalModelManager.readCatalogFromAssets(activity)
-        } ?: throw IllegalStateException("Каталог models.json не найден")
-
-        downloadModelId = chosenEntry.id
-        downloadStateWire = "downloading"
-        downloadedBytes = 0L
-        downloadTotalBytes = chosenEntry.sizeBytes
-        downloadErrorMsg = null
-        emitAiStatusEvent()
-
-        modelDownloadJob = scope.launch(Dispatchers.IO) {
-            val res = LocalModelManager.downloadAndVerifyLlm(
-                context = activity,
-                core = core,
-                modelId = chosenEntry.id,
-                allowMetered = allowMetered,
-            ) { state ->
-                val now = System.currentTimeMillis()
-                when (state) {
-                    is ModelDownloadState.Idle -> {
-                        downloadStateWire = "idle"
-                    }
-                    is ModelDownloadState.Downloading -> {
-                        downloadStateWire = "downloading"
-                        downloadedBytes = state.downloadedBytes
-                        downloadTotalBytes = state.totalBytes
-                        if (now - lastDownloadEmitMs >= 200L) {
-                            lastDownloadEmitMs = now
-                            emitAiStatusEvent()
-                        }
-                    }
-                    is ModelDownloadState.Verifying -> {
-                        downloadStateWire = "verifying"
-                        emitAiStatusEvent()
-                    }
-                    is ModelDownloadState.Ready -> {
-                        downloadStateWire = "ready"
-                        downloadedBytes = chosenEntry.sizeBytes
-                        downloadErrorMsg = null
-                        emitAiStatusEvent()
-                    }
-                    is ModelDownloadState.Error -> {
-                        downloadStateWire = "error"
-                        downloadErrorMsg = state.message
-                        emitAiStatusEvent()
-                    }
+    private suspend fun awaitNativeScanner(mode: String, sourceCardId: String): NativeScannerOutput {
+        val launcher = onLaunchNativeScanner
+            ?: throw IllegalStateException("Сканер камеры доступен только в Android-приложении")
+        return suspendCancellableCoroutine { cont ->
+            activity.runOnUiThread {
+                launcher(mode, sourceCardId) { result ->
+                    if (cont.isActive) cont.resume(result)
                 }
-            }
-            if (res.isSuccess) {
-                runCatching { LocalModelManager.loadModelIfPresent(activity, core) }
-                downloadStateWire = "ready"
-                downloadErrorMsg = null
-                emitAiStatusEvent()
-            } else {
-                downloadStateWire = "error"
-                downloadErrorMsg = res.exceptionOrNull()?.message ?: "Ошибка загрузки модели"
-                emitAiStatusEvent()
             }
         }
     }
 
-    private fun buildAiStatusJson(): JSONObject {
-        val recommended = LocalModelManager.readCatalogFromAssets(activity)
-        val llmEntries = LocalModelManager.findCatalogEntriesByKind(activity, "LLM")
-        val modelsArr = JSONArray()
-        for (entry in llmEntries) {
-            val installedFile = LocalModelManager.resolveLocalModelFile(activity, entry)
-            modelsArr.put(
+    private fun buildScannerResponseJson(out: NativeScannerOutput, nowSec: Long): JSONObject {
+        if (out.cancelled) {
+            return JSONObject().put("ok", false).put("cancelled", true)
+        }
+        val rawQr = out.rawQr ?: out.billOutcome?.soliqQr?.rawUrl
+        if (!rawQr.isNullOrBlank()) {
+            val parsedQr = BillOcrEngine.parsePaymentQrPayload(rawQr)
+            val soliqObj = parsedQr.soliq?.let { s ->
                 JSONObject()
-                    .put("id", entry.id)
-                    .put("filename", LocalModelManager.resolveModelFilename(entry))
-                    .put("size_bytes", entry.sizeBytes)
-                    .put("downloaded", installedFile != null),
-            )
+                    .put("fiscal_drive_id", s.fiscalDriveId)
+                    .put("fiscal_receipt_id", s.fiscalReceiptId)
+                    .put("fiscal_sign", s.fiscalSign)
+                    .put("total_amount_tiyin", s.totalAmountTiyin)
+            }
+            val amount = parsedQr.amountTiyin
+            val formattedAmt = amount?.let { Money.formatTiyinToUzs(it) }
+            val summary = buildString {
+                append(parsedQr.merchant ?: parsedQr.providerHint ?: "QR-код распознан")
+                if (formattedAmt != null) {
+                    append(" · ")
+                    append(formattedAmt)
+                }
+            }
+            return JSONObject()
+                .put("ok", true)
+                .put("cancelled", false)
+                .put("mode", out.mode)
+                .put("qr_type", parsedQr.qrType)
+                .put("raw_qr", parsedQr.rawQr)
+                .put("merchant", parsedQr.merchant ?: JSONObject.NULL)
+                .put("amount_tiyin", parsedQr.amountTiyin ?: JSONObject.NULL)
+                .put("card_pan", parsedQr.cardPan ?: JSONObject.NULL)
+                .put("provider_hint", parsedQr.providerHint ?: JSONObject.NULL)
+                .put("soliq", soliqObj ?: JSONObject.NULL)
+                .put("raw_text", parsedQr.rawQr)
+                .put("is_neural_ocr", false)
+                .put("summary_ru", summary)
         }
 
-        val modelsDir = File(activity.filesDir, "models")
-        val targetEntry = recommended ?: llmEntries.firstOrNull()
-        val availBytes = LocalModelManager.queryAvailableStorageBytes(modelsDir)
-        val preflight = LocalModelManager.evaluateStoragePreflight(
-            requiredModelBytes = targetEntry?.sizeBytes ?: 0L,
-            existingPartialBytes = 0L,
-            availableBytes = availBytes,
-        )
-        val networkState = LocalModelManager.detectNetworkMeteredState(activity).name
+        val bill = out.billOutcome
+        if (bill != null) {
+            val linesArr = JSONArray()
+            bill.ocrLines.forEach { l -> linesArr.put(l.text) }
+            val formattedAmt = bill.amountTiyin?.let { Money.formatTiyinToUzs(it) }
+            val summary = buildString {
+                append(bill.merchant ?: "Чек распознан (PP-OCRv5)")
+                if (formattedAmt != null) {
+                    append(" · ")
+                    append(formattedAmt)
+                }
+            }
+            return JSONObject()
+                .put("ok", true)
+                .put("cancelled", false)
+                .put("mode", "ocr")
+                .put("qr_type", bill.sourceKind)
+                .put("raw_qr", JSONObject.NULL)
+                .put("merchant", bill.merchant ?: JSONObject.NULL)
+                .put("amount_tiyin", bill.amountTiyin ?: JSONObject.NULL)
+                .put("raw_text", bill.maskedText)
+                .put("ocr_lines", linesArr)
+                .put("is_neural_ocr", BillOcrEngine.isOcrNeuralReady())
+                .put("summary_ru", summary)
+        }
+
+        return JSONObject()
+            .put("ok", false)
+            .put("cancelled", false)
+            .put("error", "На изображении не найдены QR-код или текст чека")
+    }
+
+    private fun buildSystemPermissionsJson(): JSONObject {
+        val recentArr = JSONArray()
+        NotificationCaptureStore.recentEvents().forEach { ev ->
+            recentArr.put(
+                JSONObject()
+                    .put("id", ev.id)
+                    .put("source_package", ev.sourcePackage)
+                    .put("title", ev.title)
+                    .put("masked_text", ev.maskedText)
+                    .put("outcome", ev.outcome)
+                    .put("amount_tiyin", ev.amountTiyin ?: JSONObject.NULL)
+                    .put("timestamp_sec", ev.timestampSec),
+            )
+        }
+        val micGranted = ContextCompat.checkSelfPermission(
+            activity,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        val camGranted = ContextCompat.checkSelfPermission(
+            activity,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+        return JSONObject()
+            .put("is_native_android", true)
+            .put("notification_access_granted", OemBackgroundHelper.isNotificationListenerEnabled(activity))
+            .put("battery_optimization_ignored", OemBackgroundHelper.isIgnoringBatteryOptimizations(activity))
+            .put("microphone_granted", micGranted)
+            .put("camera_granted", camGranted)
+            .put("oem_vendor", OemBackgroundHelper.detectOemVendor().name)
+            .put("capture_all_apps", NotificationCaptureStore.isCaptureAllAppsEnabled(activity))
+            .put("recent_notifications", recentArr)
+    }
+
+    private fun buildSpeakerStatusJson(): JSONObject {
+        val profile = core.speakerProfileInfo()
+        val embResolved = LocalModelManager.resolveLocalArtifactByKind(activity, "SPEAKER_EMBEDDING")
+        return JSONObject()
+            .put("enrolled", profile != null)
+            .put("profile", profile?.let(::speakerProfileToJson) ?: JSONObject.NULL)
+            .put("onnx_installed", embResolved != null)
+            .put("onnx_ready", SpeakerEmbedder.isNeuralOnnxReady())
+            .put("active_model_id", SpeakerEmbedder.activeModelId())
+    }
+
+    private fun speakerProfileToJson(profile: uniffi.argon_core.SpeakerProfileInfo): JSONObject =
+        JSONObject()
+            .put("model_id", profile.modelId)
+            .put("dim", profile.dim.toInt())
+            .put("samples", profile.samples.toInt())
+            .put("threshold", profile.threshold.toDouble())
+            .put("created_at", profile.createdAt)
+
+    private fun chatItemToJson(item: ChatItem): JSONObject =
+        JSONObject()
+            .put("id", item.id)
+            .put("role", item.role)
+            .put("trigger_kind", item.triggerKind ?: JSONObject.NULL)
+            .put("body_text", item.bodyText)
+            .put("status", item.status)
+            .put("created_at", item.createdAt)
+
+    private suspend fun captureShortSampleInMemory(durationSec: Int = 3): FloatArray =
+        withContext(Dispatchers.IO) {
+            val captured = arrayOfNulls<FloatArray>(1)
+            val deadlineMs = System.currentTimeMillis() + durationSec * 1000L
+            AudioCapture.withContext(activity, maxDurationSeconds = durationSec)
+                .capturePushToTalkInMemory(
+                    shouldContinueRecording = { System.currentTimeMillis() < deadlineMs },
+                    onAudioReady = { pcm -> captured[0] = pcm.copyOf() },
+                )
+            captured[0] ?: FloatArray(0)
+        }
+
+    private fun buildAiStatusJson(): JSONObject {
+        val allEntries = LocalModelManager.readAllCatalogEntriesFromAssets(activity)
+        val recommended = LocalModelManager.readCatalogFromAssets(activity)
+        val llmEntries = allEntries.filter { it.kind.equals("LLM", ignoreCase = true) }
 
         val llmStatusObj = core.llmStatus()
         var llmStateWire = "not_loaded"
@@ -1107,6 +1566,54 @@ internal class TiyinWebBridge(
             }
         }
 
+        val vadInstalled = LocalModelManager.resolveLocalArtifactByKind(activity, "VAD")
+        val sttResolved = LocalModelManager.resolveExtractedSttModelDir(activity)
+        val sttReady = OfflineSpeechRecognizer.isReady()
+        val speakerInstalled = LocalModelManager.resolveLocalArtifactByKind(activity, "SPEAKER_EMBEDDING")
+        val speakerReady = SpeakerEmbedder.isNeuralOnnxReady()
+        val ocrDetReady = LocalModelManager.resolveLocalArtifactFile(activity, BillOcrEngine.MODEL_DET_ID) != null
+        val ocrRecReady = LocalModelManager.resolveLocalArtifactFile(activity, BillOcrEngine.MODEL_REC_ID) != null
+        val ocrReady = BillOcrEngine.isOcrNeuralReady()
+
+        val modelsArr = JSONArray()
+        val allCatalogArr = JSONArray()
+        for (entry in allEntries) {
+            val installed = LocalModelManager.isCatalogModelInstalled(activity, entry)
+            val loaded = when (entry.kind.uppercase(Locale.ROOT)) {
+                "LLM" -> loadedModelId == entry.id
+                "STT" -> sttReady && (OfflineSpeechRecognizer.activeModelId() == entry.id || sttResolved?.first?.id == entry.id)
+                "VAD" -> installed
+                "SPEAKER_EMBEDDING" -> speakerReady && SpeakerEmbedder.activeModelId() == entry.id
+                "OCR_DET", "OCR_REC" -> ocrReady && installed
+                else -> false
+            }
+            val itemObj = JSONObject()
+                .put("id", entry.id)
+                .put("kind", entry.kind)
+                .put("filename", LocalModelManager.resolveModelFilename(entry))
+                .put("size_bytes", entry.sizeBytes)
+                .put("downloaded", installed)
+                .put("loaded", loaded)
+            allCatalogArr.put(itemObj)
+            if (entry.kind.equals("LLM", ignoreCase = true)) {
+                modelsArr.put(itemObj)
+            }
+        }
+
+        val bundleIds = LocalModelManager.recommendedBundleIds(activity)
+        val bundleArr = JSONArray().apply { bundleIds.forEach { put(it) } }
+        val snap = ModelInstallCoordinator.snapshot()
+
+        val modelsDir = File(activity.filesDir, "models")
+        val targetEntry = recommended ?: llmEntries.firstOrNull()
+        val availBytes = LocalModelManager.queryAvailableStorageBytes(modelsDir)
+        val preflight = LocalModelManager.evaluateStoragePreflight(
+            requiredModelBytes = targetEntry?.sizeBytes ?: 0L,
+            existingPartialBytes = 0L,
+            availableBytes = availBytes,
+        )
+        val networkState = LocalModelManager.detectNetworkMeteredState(activity).name
+
         val cloudKey = cloudPrefs.getString("cloud_api_key", "")?.trim().orEmpty()
         val cloudBaseUrl = cloudPrefs.getString("cloud_base_url", "https://coarena.ai/api/v1")
             ?.trim().orEmpty().ifEmpty { "https://coarena.ai/api/v1" }
@@ -1120,11 +1627,26 @@ internal class TiyinWebBridge(
             .put("llm_error", llmError ?: JSONObject.NULL)
             .put("recommended_model_id", targetEntry?.id ?: JSONObject.NULL)
             .put("available_models", modelsArr)
-            .put("download_state", downloadStateWire)
-            .put("download_model_id", downloadModelId ?: JSONObject.NULL)
-            .put("downloaded_bytes", downloadedBytes)
-            .put("total_bytes", downloadTotalBytes)
-            .put("download_error", downloadErrorMsg ?: JSONObject.NULL)
+            .put("all_models", allCatalogArr)
+            .put("recommended_bundle_ids", bundleArr)
+            .put("vad_installed", vadInstalled != null)
+            .put("vad_model_id", vadInstalled?.first?.id ?: JSONObject.NULL)
+            .put("stt_installed", sttResolved != null)
+            .put("stt_ready", sttReady)
+            .put("stt_model_id", OfflineSpeechRecognizer.activeModelId() ?: sttResolved?.first?.id ?: JSONObject.NULL)
+            .put("speaker_onnx_installed", speakerInstalled != null)
+            .put("speaker_onnx_ready", speakerReady)
+            .put("speaker_model_id", if (speakerReady) SpeakerEmbedder.activeModelId() else (speakerInstalled?.first?.id ?: JSONObject.NULL))
+            .put("ocr_installed", ocrDetReady && ocrRecReady)
+            .put("ocr_ready", ocrReady)
+            .put("download_state", snap.state)
+            .put("download_model_id", snap.activeModelId ?: JSONObject.NULL)
+            .put("downloaded_bytes", snap.downloadedBytes)
+            .put("total_bytes", snap.totalBytes)
+            .put("download_error", snap.errorMessage ?: JSONObject.NULL)
+            .put("queue_index", snap.queueIndex)
+            .put("queue_total", snap.queueTotal)
+            .put("download_speed_bps", snap.speedBytesPerSec)
             .put("network_state", networkState)
             .put("storage_available_bytes", preflight.availableBytes)
             .put("storage_required_bytes", preflight.requiredBytes)
@@ -1457,7 +1979,7 @@ internal class TiyinWebBridge(
         if (hasOfflineStt) {
             voiceCaptureJob = scope.launch(Dispatchers.IO) {
                 try {
-                    AudioCapture(maxDurationSeconds = 8).capturePushToTalkInMemory(
+                    AudioCapture.withContext(activity, maxDurationSeconds = 8).capturePushToTalkInMemory(
                         shouldContinueRecording = { voiceListeningFlag.get() },
                         onAudioReady = { pcm ->
                             when (val res = OfflineSpeechRecognizer.transcribeInMemory(pcm, 16_000, activity)) {

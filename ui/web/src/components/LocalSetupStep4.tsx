@@ -1,4 +1,10 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  isNativeAndroidBridge,
+  openBatterySettingsApi,
+  openNotificationAccessApi,
+  setCaptureAllAppsApi,
+} from '../api/argonClient';
 import { leatherFoley } from '../utils/leatherFoleyAudio';
 import type { DevicePlatform } from './DockedCardScene3D';
 
@@ -637,6 +643,12 @@ export const LocalSetupStep4 = memo(function LocalSetupStep4({
                   onChange={(next) => {
                     leatherFoley.unlock();
                     onNotificationsEnabledChange(next);
+                    if (isNativeAndroidBridge()) {
+                      void setCaptureAllAppsApi(next).catch(() => {});
+                      if (next) {
+                        void openNotificationAccessApi().catch(() => {});
+                      }
+                    }
                   }}
                   testId="toggle-notifications"
                 />
@@ -661,6 +673,9 @@ export const LocalSetupStep4 = memo(function LocalSetupStep4({
                   onChange={(next) => {
                     leatherFoley.unlock();
                     onBackgroundEnabledChange(next);
+                    if (isNativeAndroidBridge() && next) {
+                      void openBatterySettingsApi().catch(() => {});
+                    }
                   }}
                   testId="toggle-background"
                 />

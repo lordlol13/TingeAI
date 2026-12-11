@@ -181,6 +181,34 @@ export function TiyinMainApp({
   }, [active, loadWalletData, navigateTo]);
 
   useEffect(() => {
+    if (!active || typeof window === 'undefined') return;
+    window.__tiyinVaultUpdated = () => {
+      void fetchWalletState()
+        .then((next) => {
+          applyArgonState(next);
+          void refreshAnalytics();
+        })
+        .catch(() => {});
+    };
+    window.__tiyinSharedText = (payloadJson: string) => {
+      try {
+        const parsed = JSON.parse(payloadJson) as { text?: string };
+        const txt = (parsed.text ?? '').trim();
+        if (txt) {
+          setVoiceCommandDraft(txt);
+          navigateTo('chat');
+        }
+      } catch {
+        // ignore invalid payload
+      }
+    };
+    return () => {
+      window.__tiyinVaultUpdated = undefined;
+      window.__tiyinSharedText = undefined;
+    };
+  }, [active, applyArgonState, navigateTo, refreshAnalytics]);
+
+  useEffect(() => {
     return () => {
       if (voiceHoldTimerRef.current !== null) window.clearTimeout(voiceHoldTimerRef.current);
       if (coinTapTimerRef.current !== null) window.clearTimeout(coinTapTimerRef.current);
@@ -517,6 +545,11 @@ export function TiyinMainApp({
                 onOpenTransactions={handleOpenTransactions}
                 onOpenTransfer={handleOpenTransfer}
                 onOpenChatWithPrompt={handleOpenChatWithPrompt}
+                onOpenChatWithCommand={(cmd) => {
+                  setVoiceCommandDraft(cmd);
+                  navigateTo('chat');
+                }}
+                onWalletStateSync={handleWalletStateSync}
                 onTopUpCard={handleTopUpCard}
                 onChangeRailMode={handleChangeRailMode}
                 onOpenAddCard={onOpenAddCard}

@@ -8,6 +8,7 @@ import {
   mapArgonContactToRecipient,
   mapArgonNetwork,
   mapArgonTxToWalletTx,
+  resolveNativeRequestTimeoutMs,
   tiyinToUzs,
   uzsToTiyin,
 } from './argonClient.ts';
@@ -113,4 +114,12 @@ test('mapArgonTxToWalletTx classifies Сегодня, Вчера, Ранее and
   assert.equal(txEarlier.group, 'Ранее');
   assert.equal(txEarlier.amountUzs, -250_000);
   assert.equal(txEarlier.brand, 'korzinka');
+});
+
+test('resolveNativeRequestTimeoutMs grants extended window for camera/model ops', () => {
+  assert.equal(resolveNativeRequestTimeoutMs('/api/qr/scan'), 120_000);
+  assert.equal(resolveNativeRequestTimeoutMs('/api/ocr/scan'), 120_000);
+  assert.equal(resolveNativeRequestTimeoutMs('/api/models/test'), 120_000);
+  assert.equal(resolveNativeRequestTimeoutMs('/api/ai/load'), 120_000);
+  assert.equal(resolveNativeRequestTimeoutMs('/api/state'), 35_000);
 });

@@ -11,6 +11,7 @@ import android.speech.RecognizerIntent
 import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -27,6 +28,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
@@ -601,69 +603,88 @@ object LocalModelManager {
                     }
 
                     if (!alreadyCompletePart) {
-                        var existingPart = if (partFile.exists()) partFile.length() else 0L
-                        var conn = openConnectionFollowingRedirects(entry.url, existingPart)
-                        try {
-                            var code = conn.responseCode
-                            if (code == 416 && existingPart > 0L) {
-                                conn.disconnect()
-                                partFile.delete()
-                                existingPart = 0L
-                                conn = openConnectionFollowingRedirects(entry.url, 0L)
-                                code = conn.responseCode
-                            }
-                            if (code !in 200..299) {
-                                val msg = "Ошибка загрузки модели (HTTP $code)"
-                                onProgress(ModelDownloadState.Error(msg))
-                                return@withLock Result.failure(IllegalStateException(msg))
-                            }
-
-                            var appendMode = (code == HttpURLConnection.HTTP_PARTIAL && existingPart > 0L)
-                            if (appendMode) {
-                                val rangeStart = parseContentRangeStart(conn.getHeaderField("Content-Range"))
-                                if (rangeStart != null && rangeStart != existingPart) {
-                                    if (rangeStart == 0L) {
-                                        appendMode = false
-                                    } else {
-                                        val msg = "Некорректный смещённый диапазон Content-Range: ${conn.getHeaderField("Content-Range")}"
-                                        onProgress(ModelDownloadState.Error(msg))
-                                        return@withLock Result.failure(IllegalStateException(msg))
-                                    }
+                        var streamCompleted = false
+                        var lastStreamError: IOException? = null
+                        val maxIoRetries = 4
+                        for (ioRetry in 0 until maxIoRetries) {
+                            coroutineContext.ensureActive()
+                            var existingPart = if (partFile.exists()) partFile.length() else 0L
+                            var conn = openConnectionFollowingRedirects(entry.url, existingPart)
+                            try {
+                                var code = conn.responseCode
+                                if (code == 416 && existingPart > 0L) {
+                                    conn.disconnect()
+                                    partFile.delete()
+                                    existingPart = 0L
+                                    conn = openConnectionFollowingRedirects(entry.url, 0L)
+                                    code = conn.responseCode
                                 }
-                            }
+                                if (code !in 200..299) {
+                                    val msg = "Ошибка загрузки модели (HTTP $code)"
+                                    onProgress(ModelDownloadState.Error(msg))
+                                    return@withLock Result.failure(IllegalStateException(msg))
+                                }
 
-                            var downloaded = if (appendMode) existingPart else 0L
-                            val contentLen = conn.contentLengthLong
-                            val total = when {
-                                entry.sizeBytes > 0L -> entry.sizeBytes
-                                contentLen > 0L && appendMode -> existingPart + contentLen
-                                contentLen > 0L -> contentLen
-                                else -> -1L
-                            }
-                            if (appendMode && downloaded > 0L) {
-                                onProgress(ModelDownloadState.Downloading(downloaded, total))
-                            }
-
-                            conn.inputStream.use { input ->
-                                FileOutputStream(partFile, appendMode).use { output ->
-                                    val buffer = ByteArray(64 * 1024)
-                                    var lastReport = downloaded
-                                    while (true) {
-                                        coroutineContext.ensureActive()
-                                        val read = input.read(buffer)
-                                        if (read <= 0) break
-                                        output.write(buffer, 0, read)
-                                        downloaded += read
-                                        if (downloaded - lastReport >= 1_048_576L || (total > 0L && downloaded >= total)) {
-                                            lastReport = downloaded
-                                            onProgress(ModelDownloadState.Downloading(downloaded, total))
+                                var appendMode = (code == HttpURLConnection.HTTP_PARTIAL && existingPart > 0L)
+                                if (appendMode) {
+                                    val rangeStart = parseContentRangeStart(conn.getHeaderField("Content-Range"))
+                                    if (rangeStart != null && rangeStart != existingPart) {
+                                        if (rangeStart == 0L) {
+                                            appendMode = false
+                                        } else {
+                                            val msg = "Некорректный смещённый диапазон Content-Range: ${conn.getHeaderField("Content-Range")}"
+                                            onProgress(ModelDownloadState.Error(msg))
+                                            return@withLock Result.failure(IllegalStateException(msg))
                                         }
                                     }
-                                    output.flush()
                                 }
+
+                                var downloaded = if (appendMode) existingPart else 0L
+                                val contentLen = conn.contentLengthLong
+                                val total = when {
+                                    entry.sizeBytes > 0L -> entry.sizeBytes
+                                    contentLen > 0L && appendMode -> existingPart + contentLen
+                                    contentLen > 0L -> contentLen
+                                    else -> -1L
+                                }
+                                if (downloaded > 0L || ioRetry > 0) {
+                                    onProgress(ModelDownloadState.Downloading(downloaded, total))
+                                }
+
+                                conn.inputStream.use { input ->
+                                    FileOutputStream(partFile, appendMode).use { output ->
+                                        val buffer = ByteArray(64 * 1024)
+                                        var lastReport = downloaded
+                                        val reportStepBytes = 262_144L
+                                        while (true) {
+                                            coroutineContext.ensureActive()
+                                            val read = input.read(buffer)
+                                            if (read <= 0) break
+                                            output.write(buffer, 0, read)
+                                            downloaded += read
+                                            if (downloaded - lastReport >= reportStepBytes || (total > 0L && downloaded >= total)) {
+                                                lastReport = downloaded
+                                                onProgress(ModelDownloadState.Downloading(downloaded, total))
+                                            }
+                                        }
+                                        output.flush()
+                                    }
+                                }
+                                streamCompleted = true
+                                break
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: IOException) {
+                                lastStreamError = e
+                                if (ioRetry + 1 < maxIoRetries) {
+                                    delay(1000L * (ioRetry + 1))
+                                }
+                            } finally {
+                                conn.disconnect()
                             }
-                        } finally {
-                            conn.disconnect()
+                        }
+                        if (!streamCompleted && lastStreamError != null) {
+                            throw lastStreamError
                         }
                     }
 
@@ -859,9 +880,11 @@ object LocalModelManager {
         validateModelDownloadUrl(currentParsed, requireHttps)
         for (hop in 0..maxRedirects) {
             val conn = (currentParsed.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 20_000
-                readTimeout = 30_000
+                connectTimeout = 25_000
+                readTimeout = 60_000
                 instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "TiyinWallet/1.0 (Android)")
+                setRequestProperty("Accept", "*/*")
                 if (rangeStart > 0L) {
                     setRequestProperty("Range", "bytes=$rangeStart-")
                 }
@@ -895,6 +918,76 @@ object LocalModelManager {
 
     suspend fun loadModelIfPresent(context: Context, core: ArgonCore): Result<LlmInfo> =
         loadModelIfPresentInternal(context, core)
+
+    suspend fun loadModelById(context: Context, core: ArgonCore, modelId: String): Result<LlmInfo> {
+        val entry = findCatalogEntryById(context, modelId)
+            ?: return Result.failure(IllegalStateException("Модель $modelId не найдена в каталоге"))
+        return loadModelIfPresentInternal(context, core, catalogOverride = entry)
+    }
+
+    fun isCatalogModelInstalled(context: Context, entry: ModelCatalogEntry): Boolean {
+        if (entry.kind.equals("STT", ignoreCase = true)) {
+            val roots = listOfNotNull(
+                File(context.filesDir, "models"),
+                context.getExternalFilesDir("models")
+            )
+            val archiveBase = resolveModelFilename(entry).removeSuffix(".tar.bz2")
+            return roots.any { root ->
+                hasSttModelFiles(File(root, entry.id)) || hasSttModelFiles(File(root, archiveBase))
+            }
+        }
+        return resolveLocalModelFile(context, entry) != null
+    }
+
+    fun deleteCatalogModel(context: Context, modelId: String): Boolean {
+        val entry = findCatalogEntryById(context, modelId) ?: return false
+        val filename = resolveModelFilename(entry)
+        val roots = listOfNotNull(
+            File(context.filesDir, "models"),
+            context.getExternalFilesDir("models")
+        )
+        var deletedAny = false
+        for (root in roots) {
+            listOf(
+                File(root, filename),
+                File(root, "$filename.part")
+            ).forEach { file ->
+                if (file.exists() && file.delete()) {
+                    deletedAny = true
+                }
+            }
+            if (entry.kind.equals("STT", ignoreCase = true)) {
+                val archiveBase = filename.removeSuffix(".tar.bz2")
+                listOf(
+                    File(root, entry.id),
+                    File(root, archiveBase),
+                    File(root, "${entry.id}.extract_tmp")
+                ).forEach { dir ->
+                    if (dir.exists() && dir.deleteRecursively()) {
+                        deletedAny = true
+                    }
+                }
+            }
+        }
+        if (entry.kind.equals("LLM", ignoreCase = true)) {
+            clearVerifiedModelCache(context)
+        }
+        return deletedAny
+    }
+
+    fun recommendedBundleIds(context: Context): List<String> {
+        val preferredLlm = COMPACT_LLM_MODEL_ID
+        val wanted = listOf(
+            preferredLlm,
+            "silero-vad-int8",
+            "gigaam-v3-russian-ctc-int8",
+            "wespeaker-en-voxceleb-campplus-lm",
+            "pp-ocrv5-mobile-det",
+            "pp-ocrv5-cyrillic-mobile-rec"
+        )
+        val availableIds = readAllCatalogEntriesFromAssets(context).map { it.id }.toSet()
+        return wanted.filter { it in availableIds }
+    }
 
     @VisibleForTesting
     internal suspend fun loadModelIfPresentInternal(

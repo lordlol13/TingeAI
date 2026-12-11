@@ -149,6 +149,9 @@ class MainActivity : FragmentActivity() {
                                 TiyinWebScreen(
                                     core = core,
                                     activity = this@MainActivity,
+                                    pendingSharedDraft = uiState.assistantDraftText,
+                                    pendingSharedChannel = uiState.assistantDraftChannel,
+                                    onConsumeSharedDraft = { viewModel.consumeAssistantDraft() },
                                     onFallbackToNative = { useNativeFallback = true }
                                 )
                             }

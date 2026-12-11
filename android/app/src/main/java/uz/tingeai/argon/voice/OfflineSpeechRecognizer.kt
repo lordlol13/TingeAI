@@ -144,6 +144,8 @@ object OfflineSpeechRecognizer {
 
     fun isReady(): Boolean = sttSlot.isReady()
 
+    fun activeModelId(): String? = sttSlot.currentOrNull()?.modelId
+
     private fun createSttBackend(context: Context): SttBackend? {
         val resolved = LocalModelManager.resolveExtractedSttModelDir(context) ?: return null
         val (entry, dir) = resolved

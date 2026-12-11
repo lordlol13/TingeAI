@@ -68,6 +68,16 @@ data class BillScanOutcome(
     val proposal: CommandProposal?
 )
 
+data class ParsedPaymentQr(
+    val qrType: String,
+    val rawQr: String,
+    val merchant: String?,
+    val amountTiyin: Long?,
+    val cardPan: String?,
+    val providerHint: String?,
+    val soliq: SoliqQrPayload?,
+)
+
 internal data class PreparedImageTensor(
     val chw: FloatArray,
     val width: Int,
@@ -192,6 +202,130 @@ object BillOcrEngine {
 
     fun release() {
         ocrSlot.release()
+    }
+
+    /**
+     * Классифицирует любой QR-код из Узбекистана:
+     * - фискальный чек Soliq.uz (`SOLIQ_FISCAL`)
+     * - платёжный QR Payme / Click / Uzum / HUMO EMVCo (`UZBEK_PAYMENT_QR`)
+     * - номер карты 16 цифр (`CARD_PAN`)
+     * - произвольный QR (`GENERIC_QR`)
+     */
+    fun parsePaymentQrPayload(rawQr: String): ParsedPaymentQr {
+        val trimmed = rawQr.trim()
+        val soliq = parseSoliqQrUrl(trimmed)
+        if (soliq != null) {
+            return ParsedPaymentQr(
+                qrType = "SOLIQ_FISCAL",
+                rawQr = trimmed,
+                merchant = "Чек Soliq #${soliq.fiscalReceiptId}",
+                amountTiyin = soliq.totalAmountTiyin,
+                cardPan = null,
+                providerHint = "Soliq.uz",
+                soliq = soliq,
+            )
+        }
+
+        val lower = trimmed.lowercase()
+        val provider = when {
+            lower.contains("payme") -> "Payme"
+            lower.contains("click.uz") || lower.contains("my.click") -> "Click"
+            lower.contains("uzum") -> "Uzum"
+            lower.contains("humo") -> "HUMO"
+            lower.contains("uzcard") -> "Uzcard"
+            else -> null
+        }
+
+        // EMVCo Merchant Presented QR (starts with "000201")
+        if (trimmed.startsWith("000201") && trimmed.length >= 16) {
+            val tlv = parseEmvTlvTags(trimmed)
+            val merchant = tlv["59"]?.trim()?.ifEmpty { null } ?: provider ?: "HUMO / Uzcard QR"
+            val rawAmt = tlv["54"]?.trim()
+            val amountTiyin = rawAmt?.let { s ->
+                runCatching {
+                    BigDecimal(s.replace(',', '.'))
+                        .multiply(BigDecimal(100))
+                        .setScale(0, RoundingMode.HALF_UP)
+                        .longValueExact()
+                }.getOrNull()?.takeIf { it > 0L }
+            }
+            return ParsedPaymentQr(
+                qrType = "UZBEK_PAYMENT_QR",
+                rawQr = trimmed,
+                merchant = merchant,
+                amountTiyin = amountTiyin,
+                cardPan = null,
+                providerHint = provider ?: "EMV QR",
+                soliq = null,
+            )
+        }
+
+        // URL / deep link with Payme / Click / Uzum amount query param
+        if (provider != null) {
+            val queryAmount = Regex("""(?i)(?:^|[?&#])(?:amount|a|sum|s)=([0-9]+(?:[.,][0-9]{1,2})?)""")
+                .find(trimmed)?.groupValues?.getOrNull(1)
+            val amountTiyin = queryAmount?.let { s ->
+                runCatching {
+                    val bd = BigDecimal(s.replace(',', '.'))
+                    // Payme links often pass amount in tiyin if >= 100_000 and integer, otherwise soums
+                    val rawLong = bd.toLong()
+                    if (!s.contains('.') && !s.contains(',') && lower.contains("payme") && rawLong >= 100_000L) {
+                        rawLong
+                    } else {
+                        bd.multiply(BigDecimal(100)).setScale(0, RoundingMode.HALF_UP).longValueExact()
+                    }
+                }.getOrNull()?.takeIf { it > 0L }
+            }
+            val merchantParam = Regex("""(?i)(?:^|[?&#])(?:merchant|m|name|recipient)=([^&#]+)""")
+                .find(trimmed)?.groupValues?.getOrNull(1)?.take(48)
+            return ParsedPaymentQr(
+                qrType = "UZBEK_PAYMENT_QR",
+                rawQr = trimmed,
+                merchant = merchantParam ?: "$provider QR",
+                amountTiyin = amountTiyin,
+                cardPan = null,
+                providerHint = provider,
+                soliq = null,
+            )
+        }
+
+        val compactDigits = trimmed.replace(" ", "").replace("-", "")
+        if (compactDigits.length == 16 && compactDigits.all { it.isDigit() }) {
+            return ParsedPaymentQr(
+                qrType = "CARD_PAN",
+                rawQr = trimmed,
+                merchant = "Карта ••${compactDigits.takeLast(4)}",
+                amountTiyin = null,
+                cardPan = compactDigits,
+                providerHint = null,
+                soliq = null,
+            )
+        }
+
+        return ParsedPaymentQr(
+            qrType = "GENERIC_QR",
+            rawQr = trimmed,
+            merchant = null,
+            amountTiyin = extractMaxReceiptAmountTiyin(trimmed),
+            cardPan = null,
+            providerHint = null,
+            soliq = null,
+        )
+    }
+
+    private fun parseEmvTlvTags(emv: String): Map<String, String> {
+        val out = HashMap<String, String>()
+        var idx = 0
+        while (idx + 4 <= emv.length) {
+            val tag = emv.substring(idx, idx + 2)
+            val len = emv.substring(idx + 2, idx + 4).toIntOrNull() ?: break
+            val valStart = idx + 4
+            val valEnd = valStart + len
+            if (len < 0 || valEnd > emv.length) break
+            out[tag] = emv.substring(valStart, valEnd)
+            idx = valEnd
+        }
+        return out
     }
 
     /**

@@ -460,11 +460,26 @@ fn build_desktop_ai_status_json(cfg: &CoarenaConfig) -> serde_json::Value {
         "llm_error": null,
         "recommended_model_id": null,
         "available_models": [],
+        "all_models": [],
+        "recommended_bundle_ids": [],
+        "vad_installed": false,
+        "vad_model_id": null,
+        "stt_installed": false,
+        "stt_ready": false,
+        "stt_model_id": null,
+        "speaker_onnx_installed": false,
+        "speaker_onnx_ready": false,
+        "speaker_model_id": null,
+        "ocr_installed": false,
+        "ocr_ready": false,
         "download_state": "idle",
         "download_model_id": null,
         "downloaded_bytes": 0,
         "total_bytes": 0,
         "download_error": null,
+        "queue_index": 0,
+        "queue_total": 0,
+        "download_speed_bps": 0,
         "network_state": "UNMETERED",
         "storage_available_bytes": 0,
         "storage_required_bytes": 0,
@@ -787,6 +802,13 @@ fn is_known_api_route(path: &str) -> bool {
             | "/api/rail-mode"
             | "/api/ai/status"
             | "/api/ai/cloud-config"
+            | "/api/models/status"
+            | "/api/models/test"
+            | "/api/system/permissions"
+            | "/api/notifications/test-ingest"
+            | "/api/voice/speaker-status"
+            | "/api/qr/record-receipt"
+            | "/api/chat-feed"
     )
 }
 
@@ -2001,12 +2023,117 @@ fn handle_request(
                 ),
             }
         }
-        ("GET", "/api/ai/status") => respond_json(
+        ("GET", "/api/ai/status") | ("GET", "/api/models/status") => respond_json(
             request,
             200,
             allowed_origin,
             &build_desktop_ai_status_json(coarena.config()),
         ),
+        ("POST", "/api/models/test") => respond_json(
+            request,
+            200,
+            allowed_origin,
+            &json!({
+                "results": [],
+                "ai_status": build_desktop_ai_status_json(coarena.config())
+            }),
+        ),
+        ("GET", "/api/system/permissions") => respond_json(
+            request,
+            200,
+            allowed_origin,
+            &json!({
+                "is_native_android": false,
+                "notification_access_granted": false,
+                "battery_optimization_ignored": false,
+                "microphone_granted": false,
+                "camera_granted": false,
+                "oem_vendor": "OTHER",
+                "capture_all_apps": true,
+                "recent_notifications": []
+            }),
+        ),
+        ("POST", "/api/notifications/test-ingest") => {
+            let now_ts = now_epoch_secs();
+            let raw_text = serde_json::from_str::<serde_json::Value>(body_str)
+                .ok()
+                .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
+                .unwrap_or_else(|| "Pokupka: Karta *4911, 24 500.00 UZS, KORZINKA TEST".to_string());
+            let accepted = core.ingest_shared_text(raw_text, now_ts).is_ok();
+            let state = build_wallet_state(core)
+                .ok()
+                .and_then(|s| serde_json::to_value(s).ok())
+                .unwrap_or_else(|| json!({}));
+            respond_json(
+                request,
+                200,
+                allowed_origin,
+                &json!({
+                    "ok": accepted,
+                    "summary_ru": "Тестовое уведомление обработано на десктопе",
+                    "permissions": {
+                        "is_native_android": false,
+                        "notification_access_granted": false,
+                        "battery_optimization_ignored": false,
+                        "microphone_granted": false,
+                        "camera_granted": false,
+                        "oem_vendor": "OTHER",
+                        "capture_all_apps": true,
+                        "recent_notifications": []
+                    },
+                    "state": state
+                }),
+            )
+        }
+        ("GET", "/api/voice/speaker-status") => {
+            let profile = core.speaker_profile_info();
+            respond_json(
+                request,
+                200,
+                allowed_origin,
+                &json!({
+                    "enrolled": profile.is_some(),
+                    "profile": profile,
+                    "onnx_installed": false,
+                    "onnx_ready": false,
+                    "active_model_id": "spectral-cepstral-heuristic-v1"
+                }),
+            )
+        }
+        ("POST", "/api/qr/record-receipt") => {
+            let now_ts = now_epoch_secs();
+            let val = serde_json::from_str::<serde_json::Value>(body_str).unwrap_or_else(|_| json!({}));
+            let merchant = val.get("merchant").and_then(|m| m.as_str()).unwrap_or("Чек QR");
+            let amount_tiyin = val.get("amount_tiyin").and_then(|a| a.as_i64()).unwrap_or(0);
+            let card_last4 = core
+                .list_user_cards()
+                .ok()
+                .and_then(|cards| cards.into_iter().next().map(|c| c.card_last4))
+                .unwrap_or_else(|| "4911".to_string());
+            if amount_tiyin > 0 {
+                let text = format!("Оплата: {} сум, карта *{card_last4}, {merchant}", amount_tiyin / 100);
+                let _ = core.ingest_shared_text(text, now_ts);
+            }
+            let state = build_wallet_state(core)
+                .ok()
+                .and_then(|s| serde_json::to_value(s).ok())
+                .unwrap_or_else(|| json!({}));
+            respond_json(
+                request,
+                200,
+                allowed_origin,
+                &json!({
+                    "ok": true,
+                    "summary_ru": format!("Чек ({merchant}) учтён"),
+                    "state": state
+                }),
+            )
+        }
+        ("GET", "/api/chat-feed") => {
+            let now_ts = now_epoch_secs();
+            let items = core.get_active_chat_feed(now_ts).unwrap_or_default();
+            respond_json(request, 200, allowed_origin, &json!({ "items": items }))
+        }
         ("POST", "/api/ai/cloud-config") => {
             let parsed: Result<CloudAiConfigRequest, _> = serde_json::from_str(body_str);
             match parsed {

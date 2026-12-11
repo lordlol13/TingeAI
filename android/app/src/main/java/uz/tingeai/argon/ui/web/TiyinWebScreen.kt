@@ -71,6 +71,9 @@ private const val APP_ORIGIN = "https://$APP_ASSETS_HOST"
 internal fun TiyinWebScreen(
     core: ArgonCore,
     activity: FragmentActivity,
+    pendingSharedDraft: String? = null,
+    pendingSharedChannel: String? = null,
+    onConsumeSharedDraft: (() -> Unit)? = null,
     onFallbackToNative: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -81,9 +84,17 @@ internal fun TiyinWebScreen(
     var uiReady by remember { mutableStateOf(false) }
     var loadTimedOut by remember { mutableStateOf(false) }
     var diagnosticError by remember { mutableStateOf<String?>(null) }
+    var activeScannerRequest by remember { mutableStateOf<NativeScannerRequest?>(null) }
 
     val webViewVersion = remember {
         runCatching { WebView.getCurrentWebViewPackage()?.versionName }.getOrNull() ?: "неизвестно"
+    }
+
+    LaunchedEffect(uiReady, pendingSharedDraft) {
+        if (uiReady && !pendingSharedDraft.isNullOrBlank()) {
+            bridgeHolder[0]?.emitSharedTextEvent(pendingSharedDraft, pendingSharedChannel)
+            onConsumeSharedDraft?.invoke()
+        }
     }
 
     LaunchedEffect(uiReady, diagnosticError) {
@@ -173,6 +184,15 @@ internal fun TiyinWebScreen(
                         },
                         onUiErrorCallback = { msg ->
                             diagnosticError = msg
+                        },
+                        onLaunchNativeScanner = { mode, sourceCardId, callback ->
+                            activeScannerRequest = NativeScannerRequest(
+                                mode = mode,
+                                sourceCardId = sourceCardId,
+                            ) { out ->
+                                activeScannerRequest = null
+                                callback(out)
+                            }
                         },
                     )
                     bridgeHolder[0] = bridge
@@ -388,6 +408,13 @@ internal fun TiyinWebScreen(
             ) {
                 CircularProgressIndicator(color = ComposeColor(0xFF111114))
             }
+        }
+
+        activeScannerRequest?.let { scannerReq ->
+            QrReceiptScannerOverlay(
+                request = scannerReq,
+                core = core,
+            )
         }
     }
 }

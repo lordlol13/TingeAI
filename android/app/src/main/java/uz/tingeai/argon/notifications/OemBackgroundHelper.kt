@@ -166,6 +166,16 @@ object OemBackgroundHelper {
         )
     }
 
+    fun launchNotificationListenerSettings(context: Context): Boolean {
+        val candidates = listOf(
+            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${context.packageName}")
+            }
+        )
+        return launchFirstResolvableIntent(context = context, candidates = candidates)
+    }
+
     fun launchOemAutostartSettings(context: Context): Boolean {
         return launchFirstResolvableIntent(
             context = context,

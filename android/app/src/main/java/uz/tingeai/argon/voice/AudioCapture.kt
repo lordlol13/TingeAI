@@ -475,6 +475,23 @@ class AudioCapture(
             )
         }
 
+        fun testSileroVadModel(modelPath: String): Boolean {
+            val file = File(modelPath)
+            if (!file.isFile || file.length() <= 0L) return false
+            val capture = AudioCapture(sampleRateHz = 16_000, maxDurationSeconds = 1, sileroVadModelPath = modelPath)
+            val vad = capture.createVadEngine(modelPath, 16_000)
+            return try {
+                if (!vad.isNeuralSileroVad()) return false
+                val probe = ShortArray(SILERO_WINDOW_SAMPLES) { idx ->
+                    if (idx % 2 == 0) 600 else -600
+                }
+                vad.processShortFrame(probe, 0, probe.size)
+                true
+            } finally {
+                runCatching { vad.close() }
+            }
+        }
+
         internal fun computeRms(buffer: ShortArray, offset: Int, length: Int): Double {
             if (length <= 0) return 0.0
             var sumSq = 0.0
