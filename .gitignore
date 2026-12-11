@@ -49,3 +49,6 @@ Thumbs.db
 *.png.tmp
 crop_*.png
 current_view.png
+
+# Web UI dependencies
+ui/web/node_modules/

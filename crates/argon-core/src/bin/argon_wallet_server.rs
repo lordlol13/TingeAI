@@ -9,11 +9,11 @@ use argon_core::a2ui::{
 use argon_core::ai_engine;
 use argon_core::chat_templates::format_tiyin_ru;
 use argon_core::coarena::{
-    share_wallet_context_enabled, CoarenaClient, PRIVACY_HIDDEN_WALLET_CONTEXT_RU,
+    share_wallet_context_enabled, CoarenaClient, CoarenaConfig, PRIVACY_HIDDEN_WALLET_CONTEXT_RU,
 };
 use argon_core::ecdsa_p256::{derive_spki_for_secret, sign_p256_sha256_der};
 use argon_core::llm::has_prompt_injection_ru;
-use argon_core::types::{AuthProof, CommandProposal, ParseTier, TxOrigin};
+use argon_core::types::{AuthProof, CommandProposal, ParseTier, RailMode, TxOrigin};
 use argon_core::ArgonCore;
 use secrecy::{ExposeSecret, SecretBox};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -393,6 +393,7 @@ fn seed_figma_wallet(core: &ArgonCore, signer: &DemoEcdsaSigner) {
 #[derive(Debug, Serialize)]
 struct WalletStateResponse {
     demo_mode: bool,
+    rail_mode: String,
     privacy_context_shared: bool,
     total_balance_tiyin: i64,
     cards: Vec<argon_core::types::Card>,
@@ -404,9 +405,16 @@ struct WalletStateResponse {
 
 fn build_wallet_state(core: &ArgonCore) -> Result<WalletStateResponse, String> {
     let snap = core.get_wallet_snapshot().map_err(|e| e.to_string())?;
+    let rail = core.get_rail_mode().unwrap_or(RailMode::Demo);
+    let is_demo = matches!(rail, RailMode::Demo);
 
     Ok(WalletStateResponse {
-        demo_mode: true,
+        demo_mode: is_demo,
+        rail_mode: if is_demo {
+            "DEMO".to_string()
+        } else {
+            "SMART_HANDOFF".to_string()
+        },
         privacy_context_shared: share_wallet_context_enabled(),
         total_balance_tiyin: snap.total_balance_tiyin,
         cards: snap.cards,
@@ -414,6 +422,57 @@ fn build_wallet_state(core: &ArgonCore) -> Result<WalletStateResponse, String> {
         transactions: snap.transactions,
         chat_feed: snap.chat_feed,
         recurring_bills: snap.recurring_bills,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct RailModeRequest {
+    mode: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudAiConfigRequest {
+    api_key: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+}
+
+fn mask_api_key_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "•".repeat(chars.len());
+    }
+    let prefix: String = chars[..4].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}•••{suffix}")
+}
+
+fn build_desktop_ai_status_json(cfg: &CoarenaConfig) -> serde_json::Value {
+    let configured = !cfg.api_key.trim().is_empty();
+    json!({
+        "is_native_android": false,
+        "llm_status": "not_loaded",
+        "loaded_model_id": null,
+        "llm_error": null,
+        "recommended_model_id": null,
+        "available_models": [],
+        "download_state": "idle",
+        "download_model_id": null,
+        "downloaded_bytes": 0,
+        "total_bytes": 0,
+        "download_error": null,
+        "network_state": "UNMETERED",
+        "storage_available_bytes": 0,
+        "storage_required_bytes": 0,
+        "storage_sufficient": true,
+        "cloud_configured": configured,
+        "cloud_base_url": cfg.base_url,
+        "cloud_model": cfg.model,
+        "cloud_key_masked": mask_api_key_str(&cfg.api_key)
     })
 }
 
@@ -447,6 +506,41 @@ struct FeedbackRequest {
     request_id: String,
     rating: String,
     comment: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AddCardRequest {
+    raw_pan: String,
+    initial_balance_tiyin: Option<i64>,
+    is_default: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteCardRequest {
+    card_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TopUpRequest {
+    card_id: String,
+    amount_tiyin: i64,
+    sender_display: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AddContactRequest {
+    display_name: String,
+    raw_card_pan: String,
+    aliases_ru: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateBillRequest {
+    title: String,
+    category: Option<String>,
+    recipient_display: Option<String>,
+    amount_tiyin: i64,
+    due_day_of_month: i32,
 }
 
 fn safe_wallet_context(core: &ArgonCore) -> String {
@@ -562,17 +656,32 @@ fn content_type_for(path: &Path) -> &'static str {
     {
         "html" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
-        "js" => "application/javascript; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
         "json" => "application/json; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ico" => "image/x-icon",
         _ => "application/octet-stream",
+    }
+}
+
+fn find_static_asset(root: Option<&Path>, rel_path: &str) -> Option<PathBuf> {
+    let canon_root = root?;
+    let canon_path = std::fs::canonicalize(canon_root.join(rel_path)).ok()?;
+    if canon_path.starts_with(canon_root) && canon_path.is_file() {
+        Some(canon_path)
+    } else {
+        None
     }
 }
 
 fn serve_static_file(
     request: tiny_http::Request,
+    canon_ui_dist_root: Option<&Path>,
     canon_ui_root: Option<&Path>,
     req_path: &str,
     allowed_origin: Option<&str>,
@@ -594,7 +703,7 @@ fn serve_static_file(
         return;
     }
 
-    let Some(canon_root) = canon_ui_root else {
+    if canon_ui_dist_root.is_none() && canon_ui_root.is_none() {
         respond_json(
             request,
             500,
@@ -602,8 +711,11 @@ fn serve_static_file(
             &json!({ "error": "UI root unavailable" }),
         );
         return;
-    };
-    let Ok(canon_path) = std::fs::canonicalize(canon_root.join(rel_path)) else {
+    }
+
+    let Some(canon_path) = find_static_asset(canon_ui_dist_root, rel_path)
+        .or_else(|| find_static_asset(canon_ui_root, rel_path))
+    else {
         respond_json(
             request,
             404,
@@ -612,10 +724,6 @@ fn serve_static_file(
         );
         return;
     };
-    if !canon_path.starts_with(canon_root) || !canon_path.is_file() {
-        respond_json(request, 403, allowed_origin, &json!({ "error": "Forbidden" }));
-        return;
-    }
 
     if let Ok(file) = std::fs::File::open(&canon_path) {
         let ctype = content_type_for(&canon_path);
@@ -664,12 +772,21 @@ fn is_known_api_route(path: &str) -> bool {
         path,
         "/api/state"
             | "/api/select-card"
+            | "/api/cards"
+            | "/api/cards/delete"
+            | "/api/topup"
+            | "/api/contacts"
+            | "/api/analytics"
+            | "/api/bills"
             | "/api/transfer"
             | "/api/command"
             | "/api/a2ui/action"
             | "/api/feedback"
             | "/api/coarena/models"
             | "/api/confirm-pending"
+            | "/api/rail-mode"
+            | "/api/ai/status"
+            | "/api/ai/cloud-config"
     )
 }
 
@@ -695,10 +812,12 @@ fn handle_request(
     mut request: tiny_http::Request,
     core: &ArgonCore,
     signer: &DemoEcdsaSigner,
-    coarena: &CoarenaClient,
+    coarena_lock: &RwLock<Arc<CoarenaClient>>,
+    canon_ui_dist_root: Option<&Path>,
     canon_ui_root: Option<&Path>,
     bound_port: u16,
 ) {
+    let coarena = Arc::clone(&*coarena_lock.read().unwrap_or_else(|e| e.into_inner()));
     let origin_header = request_header(&request, "Origin").map(ToString::to_string);
     let origin_is_cross_site = origin_header
         .as_deref()
@@ -788,6 +907,357 @@ fn handle_request(
                         &json!({ "error": e.to_string() }),
                     ),
                 },
+                Err(e) => respond_json(
+                    request,
+                    400,
+                    allowed_origin,
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", "/api/cards") => {
+            let parsed: Result<AddCardRequest, _> = serde_json::from_str(body_str);
+            match parsed {
+                Ok(req) => {
+                    let initial_balance_tiyin = req.initial_balance_tiyin.unwrap_or(0);
+                    if initial_balance_tiyin < 0 {
+                        respond_json(
+                            request,
+                            400,
+                            allowed_origin,
+                            &json!({ "error": "initial_balance_tiyin must be >= 0" }),
+                        );
+                        return;
+                    }
+                    let now_ts = now_epoch_secs();
+                    match core.add_user_card(
+                        req.raw_pan,
+                        initial_balance_tiyin,
+                        req.is_default.unwrap_or(false),
+                        now_ts,
+                    ) {
+                        Ok(card) => match build_wallet_state(core) {
+                            Ok(state) => respond_json(
+                                request,
+                                200,
+                                allowed_origin,
+                                &json!({
+                                    "card": card,
+                                    "state": state
+                                }),
+                            ),
+                            Err(e) => {
+                                respond_json(request, 500, allowed_origin, &json!({ "error": e }))
+                            }
+                        },
+                        Err(e) => respond_json(
+                            request,
+                            400,
+                            allowed_origin,
+                            &json!({ "error": e.to_string() }),
+                        ),
+                    }
+                }
+                Err(e) => respond_json(
+                    request,
+                    400,
+                    allowed_origin,
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", "/api/cards/delete") => {
+            let parsed: Result<DeleteCardRequest, _> = serde_json::from_str(body_str);
+            match parsed {
+                Ok(req) => match core.delete_user_card(req.card_id) {
+                    Ok(()) => match build_wallet_state(core) {
+                        Ok(state) => respond_json(
+                            request,
+                            200,
+                            allowed_origin,
+                            &json!({
+                                "ok": true,
+                                "state": state
+                            }),
+                        ),
+                        Err(e) => {
+                            respond_json(request, 500, allowed_origin, &json!({ "error": e }))
+                        }
+                    },
+                    Err(e) => respond_json(
+                        request,
+                        400,
+                        allowed_origin,
+                        &json!({ "error": e.to_string() }),
+                    ),
+                },
+                Err(e) => respond_json(
+                    request,
+                    400,
+                    allowed_origin,
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", "/api/topup") => {
+            let parsed: Result<TopUpRequest, _> = serde_json::from_str(body_str);
+            match parsed {
+                Ok(req) => {
+                    if req.amount_tiyin <= 0 {
+                        respond_json(
+                            request,
+                            400,
+                            allowed_origin,
+                            &json!({ "error": "amount_tiyin must be > 0" }),
+                        );
+                        return;
+                    }
+                    let now_ts = now_epoch_secs();
+                    let sender = req
+                        .sender_display
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Пополнение счёта")
+                        .to_string();
+                    match core.record_incoming_transfer(
+                        req.card_id,
+                        sender,
+                        req.amount_tiyin,
+                        now_ts,
+                    ) {
+                        Ok(receipt) => match build_wallet_state(core) {
+                            Ok(state) => respond_json(
+                                request,
+                                200,
+                                allowed_origin,
+                                &json!({
+                                    "receipt": receipt,
+                                    "state": state
+                                }),
+                            ),
+                            Err(e) => {
+                                respond_json(request, 500, allowed_origin, &json!({ "error": e }))
+                            }
+                        },
+                        Err(e) => respond_json(
+                            request,
+                            400,
+                            allowed_origin,
+                            &json!({ "error": e.to_string() }),
+                        ),
+                    }
+                }
+                Err(e) => respond_json(
+                    request,
+                    400,
+                    allowed_origin,
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", "/api/contacts") => {
+            let parsed: Result<AddContactRequest, _> = serde_json::from_str(body_str);
+            match parsed {
+                Ok(req) => {
+                    let display_name = req.display_name.trim().to_string();
+                    if display_name.is_empty() {
+                        respond_json(
+                            request,
+                            400,
+                            allowed_origin,
+                            &json!({ "error": "display_name must not be empty" }),
+                        );
+                        return;
+                    }
+                    let now_ts = now_epoch_secs();
+                    let card_token = format!("tok_{}", Uuid::new_v4().simple());
+                    let aliases = req.aliases_ru.unwrap_or_else(|| vec![display_name.to_lowercase()]);
+                    match core.add_contact_with_aliases(
+                        display_name,
+                        req.raw_card_pan,
+                        card_token,
+                        aliases,
+                        now_ts,
+                    ) {
+                        Ok(contact) => match build_wallet_state(core) {
+                            Ok(state) => respond_json(
+                                request,
+                                200,
+                                allowed_origin,
+                                &json!({
+                                    "contact": contact,
+                                    "state": state
+                                }),
+                            ),
+                            Err(e) => {
+                                respond_json(request, 500, allowed_origin, &json!({ "error": e }))
+                            }
+                        },
+                        Err(e) => respond_json(
+                            request,
+                            400,
+                            allowed_origin,
+                            &json!({ "error": e.to_string() }),
+                        ),
+                    }
+                }
+                Err(e) => respond_json(
+                    request,
+                    400,
+                    allowed_origin,
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("GET", "/api/analytics") => {
+            let now_ts = now_epoch_secs();
+            match (
+                core.get_monthly_spend_by_category(now_ts),
+                core.list_recent_transactions(200),
+            ) {
+                (Ok(categories), Ok(txs)) => {
+                    let mut total_income_tiyin: i64 = 0;
+                    let mut total_spend_tiyin: i64 = 0;
+                    let mut weekly_buckets = [0i64; 4];
+                    let week_secs = 7 * 86_400;
+
+                    for tx in &txs {
+                        if tx.status != "COMPLETED" {
+                            continue;
+                        }
+                        if tx.direction == "INFLOW" {
+                            total_income_tiyin = total_income_tiyin.saturating_add(tx.amount_tiyin);
+                        } else if tx.direction == "OUTFLOW" {
+                            total_spend_tiyin = total_spend_tiyin.saturating_add(tx.amount_tiyin);
+                            let age = (now_ts - tx.occurred_at).max(0);
+                            let bucket_from_now = age / week_secs;
+                            if bucket_from_now < 4 {
+                                let idx = 3 - (bucket_from_now as usize);
+                                weekly_buckets[idx] =
+                                    weekly_buckets[idx].saturating_add(tx.amount_tiyin);
+                            }
+                        }
+                    }
+
+                    let weekly_spend = vec![
+                        json!({ "id": "w1", "label": "1 нед", "amount_tiyin": weekly_buckets[0] }),
+                        json!({ "id": "w2", "label": "2 нед", "amount_tiyin": weekly_buckets[1] }),
+                        json!({ "id": "w3", "label": "3 нед", "amount_tiyin": weekly_buckets[2] }),
+                        json!({ "id": "w4", "label": "4 нед", "amount_tiyin": weekly_buckets[3] }),
+                    ];
+
+                    respond_json(
+                        request,
+                        200,
+                        allowed_origin,
+                        &json!({
+                            "categories": categories,
+                            "total_income_tiyin": total_income_tiyin,
+                            "total_spend_tiyin": total_spend_tiyin,
+                            "weekly_spend": weekly_spend
+                        }),
+                    );
+                }
+                (Err(e), _) | (_, Err(e)) => respond_json(
+                    request,
+                    500,
+                    allowed_origin,
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", "/api/bills") => {
+            let parsed: Result<CreateBillRequest, _> = serde_json::from_str(body_str);
+            match parsed {
+                Ok(req) => {
+                    let title = req.title.trim().to_string();
+                    if title.is_empty() {
+                        respond_json(
+                            request,
+                            400,
+                            allowed_origin,
+                            &json!({ "error": "title must not be empty" }),
+                        );
+                        return;
+                    }
+                    if req.amount_tiyin <= 0 {
+                        respond_json(
+                            request,
+                            400,
+                            allowed_origin,
+                            &json!({ "error": "amount_tiyin must be > 0" }),
+                        );
+                        return;
+                    }
+                    if !(1..=31).contains(&req.due_day_of_month) {
+                        respond_json(
+                            request,
+                            400,
+                            allowed_origin,
+                            &json!({ "error": "due_day_of_month must be in 1..=31" }),
+                        );
+                        return;
+                    }
+                    let now_ts = now_epoch_secs();
+                    let next_due_at = match core.compute_next_due_at(req.due_day_of_month, now_ts) {
+                        Ok(ts) => ts,
+                        Err(e) => {
+                            respond_json(
+                                request,
+                                400,
+                                allowed_origin,
+                                &json!({ "error": e.to_string() }),
+                            );
+                            return;
+                        }
+                    };
+                    let category = req
+                        .category
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("OTHER")
+                        .to_string();
+                    let recipient_display = req
+                        .recipient_display
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&title)
+                        .to_string();
+                    let recipient_token = format!("bill_token:{}", category.to_lowercase());
+                    match core.confirm_schedule_bill_proposal(
+                        title,
+                        category,
+                        recipient_display,
+                        recipient_token,
+                        req.amount_tiyin,
+                        req.due_day_of_month,
+                        next_due_at,
+                    ) {
+                        Ok(bill) => match build_wallet_state(core) {
+                            Ok(state) => respond_json(
+                                request,
+                                200,
+                                allowed_origin,
+                                &json!({
+                                    "bill": bill,
+                                    "state": state
+                                }),
+                            ),
+                            Err(e) => {
+                                respond_json(request, 500, allowed_origin, &json!({ "error": e }))
+                            }
+                        },
+                        Err(e) => respond_json(
+                            request,
+                            400,
+                            allowed_origin,
+                            &json!({ "error": e.to_string() }),
+                        ),
+                    }
+                }
                 Err(e) => respond_json(
                     request,
                     400,
@@ -1479,6 +1949,105 @@ fn handle_request(
                 ),
             }
         }
+        ("POST", "/api/rail-mode") => {
+            let parsed: Result<RailModeRequest, _> = serde_json::from_str(body_str);
+            match parsed {
+                Ok(req) => {
+                    let target = match req.mode.trim().to_ascii_uppercase().as_str() {
+                        "DEMO" => RailMode::Demo,
+                        "SMART_HANDOFF" => RailMode::SmartHandoff,
+                        other => {
+                            return respond_json(
+                                request,
+                                400,
+                                allowed_origin,
+                                &json!({ "error": format!("Неизвестный режим: {other}") }),
+                            );
+                        }
+                    };
+                    if let Err(e) = core.set_rail_mode(target) {
+                        return respond_json(
+                            request,
+                            400,
+                            allowed_origin,
+                            &json!({ "error": e.to_string() }),
+                        );
+                    }
+                    match build_wallet_state(core) {
+                        Ok(state) => respond_json(
+                            request,
+                            200,
+                            allowed_origin,
+                            &json!({
+                                "ok": true,
+                                "rail_mode": state.rail_mode,
+                                "demo_mode": state.demo_mode,
+                                "state": state
+                            }),
+                        ),
+                        Err(e) => respond_json(
+                            request,
+                            500,
+                            allowed_origin,
+                            &json!({ "error": e }),
+                        ),
+                    }
+                }
+                Err(e) => respond_json(
+                    request,
+                    400,
+                    allowed_origin,
+                    &json!({ "error": format!("Некорректный JSON /api/rail-mode: {e}") }),
+                ),
+            }
+        }
+        ("GET", "/api/ai/status") => respond_json(
+            request,
+            200,
+            allowed_origin,
+            &build_desktop_ai_status_json(coarena.config()),
+        ),
+        ("POST", "/api/ai/cloud-config") => {
+            let parsed: Result<CloudAiConfigRequest, _> = serde_json::from_str(body_str);
+            match parsed {
+                Ok(req) => {
+                    let mut cfg = coarena.config().clone();
+                    if let Some(key) = req.api_key {
+                        cfg.api_key = key.trim().to_string();
+                    }
+                    if let Some(base) = req.base_url {
+                        let clean = base.trim().trim_end_matches('/').to_string();
+                        if !clean.is_empty() {
+                            if !clean.starts_with("https://") {
+                                return respond_json(
+                                    request,
+                                    400,
+                                    allowed_origin,
+                                    &json!({ "error": "Cloud Base URL должен начинаться с https://" }),
+                                );
+                            }
+                            cfg.base_url = clean;
+                        }
+                    }
+                    if let Some(model) = req.model {
+                        let clean = model.trim().to_string();
+                        if !clean.is_empty() {
+                            cfg.model = clean;
+                        }
+                    }
+                    let status_json = build_desktop_ai_status_json(&cfg);
+                    *coarena_lock.write().unwrap_or_else(|e| e.into_inner()) =
+                        Arc::new(CoarenaClient::new(cfg));
+                    respond_json(request, 200, allowed_origin, &status_json)
+                }
+                Err(e) => respond_json(
+                    request,
+                    400,
+                    allowed_origin,
+                    &json!({ "error": format!("Некорректный JSON /api/ai/cloud-config: {e}") }),
+                ),
+            }
+        }
         ("GET", "/api/coarena/models") => match coarena.list_models() {
             Ok(models) => respond_json(
                 request,
@@ -1554,7 +2123,13 @@ fn handle_request(
             allowed_origin,
             &json!({ "error": "API route not found" }),
         ),
-        ("GET", _) => serve_static_file(request, canon_ui_root, &path, allowed_origin),
+        ("GET", _) => serve_static_file(
+            request,
+            canon_ui_dist_root,
+            canon_ui_root,
+            &path,
+            allowed_origin,
+        ),
         _ => respond_json(
             request,
             405,
@@ -1594,10 +2169,15 @@ pub fn main() {
         .find(|w| w[0] == "--port")
         .and_then(|w| w[1].parse::<u16>().ok())
         .unwrap_or(8787);
+    let db_path = args
+        .windows(2)
+        .find(|w| w[0] == "--db")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| ":memory:".to_string());
 
     let core = Arc::new(
         ArgonCore::new(
-            ":memory:".to_string(),
+            db_path,
             b"0123456789abcdef0123456789abcdef".to_vec(),
             include_str!("../../../../config/test_card_bins.json").to_string(),
             include_str!("../../../../config/test_notification_rules.json").to_string(),
@@ -1609,6 +2189,8 @@ pub fn main() {
     let signer = Arc::new(DemoEcdsaSigner::generate_ephemeral());
     core.register_confirmation_public_key(signer.public_key_der().to_vec())
         .expect("Failed to register ephemeral demo ECDSA P-256 public key");
+    core.set_rail_mode(RailMode::Demo)
+        .expect("Failed to initialize desktop demo rail mode");
 
     seed_figma_wallet(&core, &signer);
 
@@ -1629,15 +2211,20 @@ pub fn main() {
         .and_then(|p| p.parent())
         .map(|p| p.join("ui"))
         .unwrap_or_else(|| PathBuf::from("ui"));
+    let canon_ui_dist_root: Option<Arc<Path>> =
+        std::fs::canonicalize(ui_root.join("dist")).ok().map(Arc::from);
     let canon_ui_root: Option<Arc<Path>> = std::fs::canonicalize(&ui_root).ok().map(Arc::from);
 
-    let coarena = Arc::new(CoarenaClient::from_env());
-    println!(
-        "Coarena Model API configured: base_url={}, model={}, share_wallet_context={}",
-        coarena.config().base_url,
-        coarena.config().model,
-        share_wallet_context_enabled()
-    );
+    let coarena = Arc::new(RwLock::new(Arc::new(CoarenaClient::from_env())));
+    {
+        let guard = coarena.read().unwrap_or_else(|e| e.into_inner());
+        println!(
+            "Coarena Model API configured: base_url={}, model={}, share_wallet_context={}",
+            guard.config().base_url,
+            guard.config().model,
+            share_wallet_context_enabled()
+        );
+    }
 
     let tiny_server = Arc::new(
         tiny_http::Server::http("127.0.0.1:0").expect("Failed to start tiny_http server"),
@@ -1660,6 +2247,7 @@ pub fn main() {
         let core_ref = Arc::clone(&core);
         let signer_ref = Arc::clone(&signer);
         let coarena_ref = Arc::clone(&coarena);
+        let ui_dist_dir = canon_ui_dist_root.clone();
         let ui_dir = canon_ui_root.clone();
         std::thread::spawn(move || {
             while let Ok(request) = server_ref.recv() {
@@ -1668,6 +2256,7 @@ pub fn main() {
                     &core_ref,
                     &signer_ref,
                     &coarena_ref,
+                    ui_dist_dir.as_deref(),
                     ui_dir.as_deref(),
                     bound_port,
                 );

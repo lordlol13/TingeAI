@@ -27,6 +27,10 @@ $ToolchainEnv = Join-Path $RepoRoot '.toolchain\env.bat'
 $UseToolchainEnv = Test-Path -LiteralPath $ToolchainEnv
 $FeatureFlag = if ($WithLlm) { '' } else { '--no-default-features' }
 
+$TingeToolsRoot = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'tingeai-tools' } else { '' }
+$TingeGcc = if ($TingeToolsRoot) { Join-Path $TingeToolsRoot 'winlibs\mingw64\bin\x86_64-w64-mingw32-gcc.exe' } else { '' }
+$UseTingeTools = (-not $UseToolchainEnv) -and $TingeGcc -and (Test-Path -LiteralPath $TingeGcc -PathType Leaf)
+
 function Invoke-RustCmd {
     param([Parameter(Mandatory = $true)][string]$CommandLine)
 
@@ -34,6 +38,19 @@ function Invoke-RustCmd {
     try {
         if ($UseToolchainEnv) {
             & cmd.exe /c "call .toolchain\env.bat && $CommandLine"
+        } elseif ($UseTingeTools) {
+            $mingwBin = Join-Path $TingeToolsRoot 'winlibs\mingw64\bin'
+            $perlBin = Join-Path $TingeToolsRoot 'perl\perl\bin'
+            $cmakeBin = Join-Path $TingeToolsRoot 'cmake\cmake-4.4.5-windows_x86_64\bin'
+            $opensslDir = Join-Path $TingeToolsRoot 'openssl-mingw64'
+            $envPrefix = @(
+                "set `"PATH=$mingwBin;$perlBin;$cmakeBin;%PATH%`"",
+                "set `"CC_x86_64_pc_windows_gnu=$TingeGcc`"",
+                "set `"X86_64_PC_WINDOWS_GNU_OPENSSL_DIR=$opensslDir`"",
+                "set `"X86_64_PC_WINDOWS_GNU_OPENSSL_NO_VENDOR=1`"",
+                "set `"X86_64_PC_WINDOWS_GNU_OPENSSL_STATIC=1`""
+            ) -join ' && '
+            & cmd.exe /c "$envPrefix && $CommandLine"
         } else {
             & cmd.exe /c $CommandLine
         }
@@ -83,6 +100,33 @@ foreach ($jsFile in $uiJsFiles) {
 }
 if (-not $nodeCmd) {
     Write-Warning "NOTE: node not found in PATH; skipped JS syntax check (zero-XSS sink check ran)."
+}
+
+$webSrcDir = Join-Path $RepoRoot 'ui\web\src'
+if (Test-Path -LiteralPath $webSrcDir -PathType Container) {
+    $webFiles = Get-ChildItem -LiteralPath $webSrcDir -Recurse -File -Include *.ts,*.tsx
+    foreach ($wf in $webFiles) {
+        $webXssMatches = Select-String -LiteralPath $wf.FullName -Pattern '(\.\s*(innerHTML|outerHTML|insertAdjacentHTML)\b|\[\s*[''"](innerHTML|outerHTML|insertAdjacentHTML)[''"]\s*\]|\bdangerouslySetInnerHTML\b)' -CaseSensitive
+        if ($webXssMatches) {
+            Write-Error "FAIL [Web XSS]: Unsafe HTML sink found in $($wf.FullName)"
+            exit 1
+        }
+    }
+}
+$webDir = Join-Path $RepoRoot 'ui\web'
+$webNodeModules = Join-Path $webDir 'node_modules'
+if ((Test-Path -LiteralPath $webNodeModules -PathType Container) -and (Get-Command npm -ErrorAction SilentlyContinue)) {
+    Push-Location -LiteralPath $webDir
+    try {
+        npm run lint
+        if ($LASTEXITCODE -ne 0) { throw "ui/web lint failed" }
+        npm test
+        if ($LASTEXITCODE -ne 0) { throw "ui/web tests failed" }
+        npm run build
+        if ($LASTEXITCODE -ne 0) { throw "ui/web build failed" }
+    } finally {
+        Pop-Location
+    }
 }
 
 Write-Host "==> [7/7] Checking static invariants (I-01..I-12) and config sync..."

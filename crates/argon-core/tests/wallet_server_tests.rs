@@ -552,6 +552,16 @@ fn wallet_server_serves_static_ui_assets_with_security_headers_and_blocks_traver
         assert!(!resp.body.is_empty());
     }
 
+    if std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../ui/dist/assets/tiyin-coin-obverse.webp")
+        .exists()
+    {
+        let coin = server.request("GET", "/assets/tiyin-coin-obverse.webp", None, None);
+        assert_eq!(coin.status_code, 200, "Failed to serve built ui/dist asset");
+        assert_eq!(coin.header("Content-Type"), Some("image/webp"));
+        assert!(!coin.body.is_empty());
+    }
+
     let traversal = server.request("GET", "/../Cargo.toml", None, None);
     assert_eq!(traversal.status_code, 400);
     assert_eq!(traversal.status_line, "HTTP/1.1 400 Bad Request");
@@ -680,4 +690,134 @@ fn wallet_server_a2ui_select_contact_bill_schedule_and_error_edges() {
         Some(&unknown_action),
     );
     assert_eq!(unknown_resp.status_code, 400);
+}
+
+#[test]
+fn wallet_server_supports_mvp_cards_topup_contacts_bills_and_analytics() {
+    let server = RunningServer::spawn();
+    let origin = format!("http://127.0.0.1:{}", server.port);
+
+    let initial = server
+        .request("GET", "/api/state", Some(&origin), None)
+        .json();
+    let initial_cards = initial["cards"].as_array().expect("cards").len();
+    let initial_total = initial["total_balance_tiyin"].as_i64().expect("total");
+    let first_card_id = initial["cards"][0]["id"].as_str().expect("first card").to_string();
+
+    // 1. Cross-origin POST to new endpoints must be rejected with 403
+    for (route, payload) in [
+        ("/api/cards", r#"{"raw_pan":"4890 1055 2841 9034"}"#),
+        ("/api/cards/delete", r#"{"card_id":"x"}"#),
+        ("/api/topup", r#"{"card_id":"x","amount_tiyin":10000}"#),
+        ("/api/contacts", r#"{"display_name":"Test","raw_card_pan":"8600 1200 0000 0004"}"#),
+        ("/api/bills", r#"{"title":"Test","amount_tiyin":10000,"due_day_of_month":5}"#),
+    ] {
+        let evil = server.request("POST", route, Some("https://evil.example"), Some(payload));
+        assert_eq!(evil.status_code, 403, "Cross-origin POST {route} must be 403");
+    }
+
+    // 2. Wrong HTTP verb on new routes must return 405
+    let bad_analytics = server.request("POST", "/api/analytics", Some(&origin), Some("{}"));
+    assert_eq!(bad_analytics.status_code, 405);
+    let bad_topup = server.request("GET", "/api/topup", Some(&origin), None);
+    assert_eq!(bad_topup.status_code, 405);
+
+    // 3. Add a card with initial balance (500 000 UZS = 50 000 000 tiyin)
+    let add_card_payload = json!({
+        "raw_pan": "4890 1055 2841 9031",
+        "initial_balance_tiyin": 50_000_000i64,
+        "is_default": false
+    })
+    .to_string();
+    let add_card_resp = server.request("POST", "/api/cards", Some(&origin), Some(&add_card_payload));
+    assert_eq!(add_card_resp.status_code, 200, "Add card failed: {}", add_card_resp.body);
+    let add_card_json = add_card_resp.json();
+    let added_card_id = add_card_json["card"]["id"].as_str().expect("added card id").to_string();
+    assert_eq!(add_card_json["state"]["cards"].as_array().map(Vec::len), Some(initial_cards + 1));
+    assert_eq!(add_card_json["state"]["total_balance_tiyin"], json!(initial_total + 50_000_000));
+
+    // 4. Top up first card (+250 000 UZS = 25 000 000 tiyin)
+    let topup_payload = json!({
+        "card_id": first_card_id,
+        "amount_tiyin": 25_000_000i64,
+        "sender_display": "Пополнение с карты"
+    })
+    .to_string();
+    let topup_resp = server.request("POST", "/api/topup", Some(&origin), Some(&topup_payload));
+    assert_eq!(topup_resp.status_code, 200, "Topup failed: {}", topup_resp.body);
+    let topup_json = topup_resp.json();
+    assert_eq!(topup_json["state"]["total_balance_tiyin"], json!(initial_total + 75_000_000));
+
+    // 5. Delete the added card
+    let del_payload = json!({ "card_id": added_card_id }).to_string();
+    let del_resp = server.request("POST", "/api/cards/delete", Some(&origin), Some(&del_payload));
+    assert_eq!(del_resp.status_code, 200, "Delete card failed: {}", del_resp.body);
+    let del_json = del_resp.json();
+    assert_eq!(del_json["ok"], json!(true));
+    assert_eq!(del_json["state"]["cards"].as_array().map(Vec::len), Some(initial_cards));
+
+    // 6. Add a contact
+    let contact_payload = json!({
+        "display_name": "Азиз",
+        "raw_card_pan": "8600 1200 0000 6109",
+        "aliases_ru": ["азиз", "азизу"]
+    })
+    .to_string();
+    let contact_resp = server.request("POST", "/api/contacts", Some(&origin), Some(&contact_payload));
+    assert_eq!(contact_resp.status_code, 200, "Add contact failed: {}", contact_resp.body);
+    assert!(contact_resp.json()["contact"]["id"].as_str().is_some());
+
+    // 7. Create a recurring bill
+    let bill_payload = json!({
+        "title": "Детский сад №14",
+        "category": "EDUCATION",
+        "recipient_display": "Детский сад №14",
+        "amount_tiyin": 120_000_000i64,
+        "due_day_of_month": 10
+    })
+    .to_string();
+    let bill_resp = server.request("POST", "/api/bills", Some(&origin), Some(&bill_payload));
+    assert_eq!(bill_resp.status_code, 200, "Create bill failed: {}", bill_resp.body);
+    assert_eq!(bill_resp.json()["bill"]["title"], json!("Детский сад №14"));
+
+    // 8. Query analytics
+    let analytics_resp = server.request("GET", "/api/analytics", Some(&origin), None);
+    assert_eq!(analytics_resp.status_code, 200, "Analytics failed: {}", analytics_resp.body);
+    let analytics_json = analytics_resp.json();
+    assert!(analytics_json["total_income_tiyin"].as_i64().unwrap_or(0) > 0);
+    assert!(analytics_json["total_spend_tiyin"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(analytics_json["weekly_spend"].as_array().map(Vec::len), Some(4));
+
+    // 9. Toggle RailMode via /api/rail-mode & read/update AI status
+    assert_eq!(initial["rail_mode"], json!("DEMO"));
+    let rail_handoff = server.request(
+        "POST",
+        "/api/rail-mode",
+        Some(&origin),
+        Some(r#"{"mode":"SMART_HANDOFF"}"#),
+    );
+    assert_eq!(rail_handoff.status_code, 200);
+    assert_eq!(rail_handoff.json()["rail_mode"], json!("SMART_HANDOFF"));
+    let rail_demo = server.request(
+        "POST",
+        "/api/rail-mode",
+        Some(&origin),
+        Some(r#"{"mode":"DEMO"}"#),
+    );
+    assert_eq!(rail_demo.status_code, 200);
+    assert_eq!(rail_demo.json()["rail_mode"], json!("DEMO"));
+
+    let ai_status = server.request("GET", "/api/ai/status", Some(&origin), None);
+    assert_eq!(ai_status.status_code, 200);
+    assert_eq!(ai_status.json()["is_native_android"], json!(false));
+
+    let cloud_save = server.request(
+        "POST",
+        "/api/ai/cloud-config",
+        Some(&origin),
+        Some(r#"{"api_key":"sk-test-1234567890","model":"gemini-3-8-flash"}"#),
+    );
+    assert_eq!(cloud_save.status_code, 200);
+    assert_eq!(cloud_save.json()["cloud_configured"], json!(true));
+    assert_eq!(cloud_save.json()["cloud_key_masked"], json!("sk-t•••7890"));
 }

@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.withContext
 import uniffi.argon_core.ArgonCore
 import uniffi.argon_core.ArgonCoreInterface
+import uniffi.argon_core.RailMode
 import uz.tingeai.argon.security.ConfirmationSigner
 import uz.tingeai.argon.security.DbKeyManager
 import uz.tingeai.argon.vision.BillOcrEngine
@@ -212,6 +213,11 @@ object EngineHolder {
             // Регистрируем аппаратный ключ ECDSA P-256 до любых пользовательских транзакций (Q5 / fail-closed)
             ConfirmationSigner.ensureRegisteredWithCore(core)
             seedFigmaDemoDataIfEmpty(core)
+            val mvpPrefs = context.applicationContext.getSharedPreferences("argon_mvp_prefs", Context.MODE_PRIVATE)
+            if (!mvpPrefs.getBoolean("default_demo_rail_v1", false)) {
+                runCatching { core.setRailMode(RailMode.DEMO) }
+                mvpPrefs.edit().putBoolean("default_demo_rail_v1", true).apply()
+            }
         }
     )
 

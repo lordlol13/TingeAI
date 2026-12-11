@@ -38,3 +38,8 @@
 -dontwarn java.awt.**
 -dontwarn javax.swing.**
 -dontwarn java.beans.**
+
+# Keep WebView @JavascriptInterface bridge methods under R8 full mode
+-keepclassmembers class uz.tingeai.argon.ui.web.** {
+    @android.webkit.JavascriptInterface <methods>;
+}

@@ -44,6 +44,13 @@ if grep -rn -E "$XSS_SINK_REGEX" ui/*.js >/dev/null 2>&1; then
     echo "FAIL [Web XSS]: Unsafe HTML sink found in ui/*.js" >&2
     exit 1
 fi
+if [[ -d ui/web/src ]]; then
+    WEB_XSS_REGEX='(\.[[:space:]]*(innerHTML|outerHTML|insertAdjacentHTML)\b|\[[[:space:]]*["'"'"'](innerHTML|outerHTML|insertAdjacentHTML)["'"'"'][[:space:]]*\]|dangerouslySetInnerHTML)'
+    if grep -rn -E "$WEB_XSS_REGEX" ui/web/src --include='*.ts' --include='*.tsx' >/dev/null 2>&1; then
+        echo "FAIL [Web XSS]: Unsafe HTML sink found in ui/web/src" >&2
+        exit 1
+    fi
+fi
 
 echo "==> [7/7] Checking static invariants (I-01..I-12) and config sync..."
 if [[ -f bindings/kotlin/uniffi/argon_core/argon_core.kt ]]; then

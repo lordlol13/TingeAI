@@ -30,6 +30,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +69,7 @@ import uz.tingeai.argon.ui.screens.SettingsPrivacyScreen
 import uz.tingeai.argon.ui.screens.TransactionsScreen
 import uz.tingeai.argon.ui.screens.WalletScreen
 import uz.tingeai.argon.ui.theme.CardThemeKind
+import uz.tingeai.argon.ui.web.TiyinWebScreen
 
 enum class ActiveScreen {
     WALLET,
@@ -115,6 +119,7 @@ class MainActivity : FragmentActivity() {
             MaterialTheme {
                 val uiState by viewModel.uiState.collectAsState()
                 val core = viewModel.coreOrNull()
+                var useNativeFallback by remember { mutableStateOf(false) }
 
                 if (!uiState.isInitialized || core == null) {
                     StartupSplashLoadingScreen(
@@ -130,31 +135,23 @@ class MainActivity : FragmentActivity() {
                             )
                         }
 
-                        AppLockState.PIN_REQUIRED -> {
-                            PinLockScreen(
-                                mode = PinLockMode.UNLOCK,
-                                onUnlocked = { viewModel.onPinUnlocked() },
-                                onPinCreated = { viewModel.onPinSetupCompleted() },
-                                onSkipDemoMode = { viewModel.onSkipDemoMode() }
-                            )
-                        }
-
-                        AppLockState.PIN_SETUP_PROMPT -> {
-                            PinLockScreen(
-                                mode = PinLockMode.SETUP,
-                                onUnlocked = { viewModel.onPinUnlocked() },
-                                onPinCreated = { viewModel.onPinSetupCompleted() },
-                                onSkipDemoMode = { viewModel.onSkipDemoMode() }
-                            )
-                        }
-
+                        AppLockState.PIN_REQUIRED,
+                        AppLockState.PIN_SETUP_PROMPT,
                         AppLockState.UNLOCKED_PIN,
                         AppLockState.UNLOCKED_DEMO -> {
-                            ArgonWalletApp(
-                                core = core,
-                                viewModel = viewModel,
-                                uiState = uiState
-                            )
+                            if (useNativeFallback) {
+                                ArgonWalletApp(
+                                    core = core,
+                                    viewModel = viewModel,
+                                    uiState = uiState
+                                )
+                            } else {
+                                TiyinWebScreen(
+                                    core = core,
+                                    activity = this@MainActivity,
+                                    onFallbackToNative = { useNativeFallback = true }
+                                )
+                            }
                         }
                     }
                 }
